@@ -31,9 +31,11 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Mobile Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "ru-RU,ru;q=0.9",
     "Referer": "https://www.stoloto.ru/",
+    "Device-Type": "MOBILE",
+    "Gosloto-Partner": "bXMjXFRXZ3coWXh6R3s1NTdUX3dnWlBMLUxmdg",
     "Cache-Control": "no-cache, no-store, must-revalidate",
     "Pragma": "no-cache",
     "Expires": "0",
@@ -121,9 +123,55 @@ def set_last_draw(key: str, draw_id: str) -> None:
         d["last_draw"][key] = str(int(draw_id))
         save_data(d)
 
-# ================== ПАРСИНГ HTML И ЛОГИКА ==================
-def clean_nums(raw: str) -> List[str]:
-    return [str(int(x)) for x in re.findall(r"\d+", raw)]
+# ================== ПАРСИНГ И ЛОГИКА ==================
+def clean_nums(raw) -> List[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        out = []
+        for x in raw:
+            if isinstance(x, dict):
+                for k in ("number", "ball", "value", "digit"):
+                    if k in x and str(x[k]).isdigit():
+                        out.append(str(int(x[k])))
+                        break
+            else:
+                s = str(x).strip()
+                if s.isdigit():
+                    out.append(str(int(s)))
+        return out
+    if isinstance(raw, str):
+        return [str(int(x)) for x in re.findall(r"\d+", raw)]
+    return []
+
+def extract_all_draws(obj) -> List[Tuple[int, str, List[str]]]:
+    """Извлекает все тиражи (номер_int, номер_str, числа) из JSON."""
+    found = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            did = None
+            for k in ("number", "drawNumber", "drawNo", "edition", "drawId"):
+                if k in x and str(x[k]).isdigit():
+                    did = str(int(x[k]))
+                    break
+            nums_raw = None
+            for k in ("winningCombination", "winningNumbers", "numbers", "balls", "combination"):
+                if k in x and isinstance(x[k], list) and len(x[k]) >= 3:
+                    nums_raw = x[k]
+                    break
+            if did and nums_raw:
+                nums = clean_nums(nums_raw)
+                if len(nums) >= 3:
+                    found.append((int(did), did, nums))
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for item in x:
+                walk(item)
+
+    walk(obj)
+    return found
 
 def calc_keno_label(main20: List[str]) -> str:
     ints = [int(x) for x in main20 if str(x).isdigit()]
@@ -156,123 +204,105 @@ def build_result(key: str, draw_id: str, nums: List[str]) -> Tuple[str, str]:
 
     if gid == "top3":
         combo = " - ".join(nums[:3])
-        text = f"{emoji} <b>{name}</b>\nТираж: <b>{did}</b>\n{combo}"
+        text = f"{emoji} {name}\nТираж: {did}\n{combo}"
     else:
         main20 = nums[-20:] if len(nums) >= 20 else nums[:20]
         row1 = " ".join(main20[:10])
         row2 = " ".join(main20[10:20])
         label = calc_keno_label(main20)
-        text = (
-            f"{emoji} <b>{name}</b>\n"
-            f"Тираж: <b>{did}</b>\n"
-            f"{label}\n"
-            f"{row1}\n"
-            f"{row2}"
-        )
+        text = f"{emoji} {name}\nТираж: {did}\n{label}\n{row1}\n{row2}"
 
     sig = hashlib.sha256(f"{key}:{draw_id}:{','.join(nums)}".encode()).hexdigest()[:16]
     return sig, text
 
-# ================== ЗАПРОСЫ К СТОЛОТО (HTML) ==================
-async def fetch_html(session: aiohttp.ClientSession, url: str) -> Optional[str]:
+# ================== ЗАПРОСЫ ==================
+async def fetch_json(session: aiohttp.ClientSession, url: str) -> Optional[dict]:
+    try:
+        sep = "&" if "?" in url else "?"
+        url_nc = f"{url}{sep}_={int(time.time() * 1000)}_{random.randint(1, 9999)}"
+        async with session.get(url_nc, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status == 200:
+                return await r.json()
+    except Exception as e:
+        logging.warning(f"JSON fetch error {url}: {e}")
+    return None
+
+async def fetch_text(session: aiohttp.ClientSession, url: str) -> Optional[str]:
     try:
         sep = "&" if "?" in url else "?"
         url_nc = f"{url}{sep}_={int(time.time() * 1000)}_{random.randint(1, 9999)}"
         async with session.get(url_nc, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=15)) as r:
             if r.status == 200:
                 return await r.text()
-            return None
     except Exception as e:
-        logging.warning(f"HTML fetch error {url}: {e}")
-        return None
+        logging.warning(f"TEXT fetch error {url}: {e}")
+    return None
 
-def parse_top3_html(html: str) -> Optional[Tuple[str, List[str]]]:
-    """Парсит страницу архива Топ-3, извлекая номер тиража и 3 числа."""
+def parse_html_json_draws(html: str) -> List[Tuple[int, str, List[str]]]:
+    """Ищет встроенный JSON с тиражами в HTML-странице архива."""
+    found = []
     soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text(" ", strip=True)
 
-    # Ищем номер тиража (обычно 6 цифр)
-    draw_id_match = re.search(r"Тираж\s*№?\s*(\d{6,7})", text, re.IGNORECASE)
-    if not draw_id_match:
-        return None
-    draw_id = draw_id_match.group(1)
+    # 1) Пробуем распарсить script-теги как JSON
+    for sc in soup.find_all("script"):
+        if not sc.string or len(sc.string) < 100:
+            continue
+        txt = sc.string.strip()
+        if txt.startswith("{") or txt.startswith("["):
+            try:
+                obj = json.loads(txt)
+                found.extend(extract_all_draws(obj))
+            except Exception:
+                pass
 
-    # Ищем комбинацию чисел (Тур 1: ...)
-    combo_match = re.search(r"Тур\s*1[:\s]*([\d\s]+)", text, re.IGNORECASE)
-    if not combo_match:
-        return None
-
-    nums = clean_nums(combo_match.group(1))[:3]
-    if len(nums) < 3:
-        return None
-
-    return draw_id, nums
-
-async def get_top3_result() -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    url = "https://www.stoloto.ru/top3/archive/"
-    async with aiohttp.ClientSession() as session:
-        html = await fetch_html(session, url)
-        if not html:
-            return None, None, "Не удалось загрузить страницу архива Топ-3"
-
-    parsed = parse_top3_html(html)
-    if not parsed:
-        return None, None, "Не удалось распарсить HTML Топ-3"
-
-    draw_id, nums = parsed
-    last_known = get_last_draw("top3")
-
-    if last_known is not None and int(draw_id) < last_known:
-        return None, None, f"HTML вернул старый тираж {draw_id}"
-
-    set_last_draw("top3", draw_id)
-    sig, text = build_result("top3", draw_id, nums)
-    return sig, text, None
-
-# ================== ЗАПРОСЫ К СТОЛОТО (API для Кено) ==================
-async def get_keno_result() -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    # Для Кено API работает стабильно, оставляем его
-    last_known = get_last_draw("keno")
-    async with aiohttp.ClientSession() as session:
-        url = "https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game=keno2"
-        headers = {
-            "User-Agent": HEADERS["User-Agent"],
-            "Accept": "application/json",
-            "Referer": "https://www.stoloto.ru/",
-            "Gosloto-Partner": "bXMjXFRXZ3coWXh6R3s1NTdUX3dnWlBMLUxmdg",
-            "Cache-Control": "no-cache",
-        }
-        try:
-            async with session.get(url, headers=headers, timeout=15) as r:
-                if r.status != 200:
-                    return None, None, f"HTTP {r.status}"
-                data = await r.json()
-        except Exception as e:
-            return None, None, str(e)
-
-    draws = data.get("draws") or []
-    if not draws:
-        return None, None, "Пустой список тиражей"
-
-    d0 = draws[0]
-    draw_id = str(d0.get("drawNumber") or d0.get("number") or "")
-    nums = clean_nums(str(d0.get("winningCombination") or d0.get("winningNumbers") or []))
-
-    if not nums:
-        return None, None, "Нет чисел в ответе"
-
-    if last_known is not None and draw_id.isdigit() and int(draw_id) < last_known:
-        return None, None, f"API вернул старый тираж {draw_id}"
-
-    set_last_draw("keno", draw_id)
-    sig, text = build_result("keno", draw_id, nums)
-    return sig, text, None
+    # 2) Regex-поиск пар "number" + "winningCombination" в скриптах
+    if not found:
+        all_txt = html
+        for m in re.finditer(r'"(?:number|drawNumber)"\s*:\s*"?(\d{5,7})"?', all_txt):
+            did = m.group(1)
+            window = all_txt[m.start(): m.start() + 2000]
+            cm = re.search(r'"winningCombination"\s*:\s*\[([^\]]+)\]', window)
+            if cm:
+                nums = clean_nums(cm.group(1))
+                if len(nums) >= 3:
+                    found.append((int(did), did, nums))
+    return found
 
 async def get_stoloto_result(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    if key == "top3":
-        return await get_top3_result()
-    else:
-        return await get_keno_result()
+    name, emoji, gid = LOTTERIES[key]
+    last_known = get_last_draw(key)
+    candidates: List[Tuple[int, str, List[str]]] = []
+
+    async with aiohttp.ClientSession() as session:
+        # 1) API v34 и v35, count=10 и count=1
+        for ver in ("v34", "v35"):
+            for count in (10, 5, 1):
+                url = f"https://www.stoloto.ru/p/api/mobile/api/{ver}/service/draws/archive?count={count}&game={gid}"
+                data = await fetch_json(session, url)
+                if data:
+                    candidates.extend(extract_all_draws(data))
+                await asyncio.sleep(0.2)
+
+        # 2) Резерв: HTML-страница архива + встроенный JSON
+        html_url = f"https://www.stoloto.ru/{gid}/archive"
+        html = await fetch_text(session, html_url)
+        if html:
+            candidates.extend(parse_html_json_draws(html))
+
+    if not candidates:
+        return None, None, "Нет данных от Столото"
+
+    # Выбираем тираж с максимальным номером
+    best = max(candidates, key=lambda x: x[0])
+    draw_num, draw_id_str, nums = best
+
+    # Защита от отката на старый кэш
+    if last_known is not None and draw_num < last_known:
+        return None, None, f"Кэш вернул старый тираж {draw_id_str} (ожидался >= {last_known})"
+
+    set_last_draw(key, draw_id_str)
+    sig, text = build_result(key, draw_id_str, nums)
+    return sig, text, None
 
 # ================== БОТ ==================
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -286,7 +316,7 @@ def tid(msg: Message) -> Optional[int]:
     return msg.message_thread_id if msg.is_topic_message else None
 
 async def send_res(chat_id: int, thread_id: Optional[int], text: str) -> None:
-    kwargs = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    kwargs = {"chat_id": chat_id, "text": text}
     if thread_id:
         kwargs["message_thread_id"] = thread_id
     await bot.send_message(**kwargs)
@@ -294,14 +324,13 @@ async def send_res(chat_id: int, thread_id: Optional[int], text: str) -> None:
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     await message.answer(
-        "👋 <b>Бот результатов Топ-3 и Кено</b>\n\n"
+        "👋 Бот результатов Топ-3 и Кено\n\n"
         "В нужной ветке отправьте:\n"
-        "<code>!топ</code> или <code>!топ3</code> — привязать Топ-3\n"
-        "<code>!кено</code> — привязать Кено\n\n"
-        "Ручная проверка: <code>!итог</code>\n"
-        "Статус: <code>!статус</code>\n"
-        "Отвязать: <code>!отвязать</code>",
-        parse_mode="HTML",
+        "!топ или !топ3 — привязать Топ-3\n"
+        "!кено — привязать Кено\n\n"
+        "Ручная проверка: !итог\n"
+        "Статус: !статус\n"
+        "Отвязать: !отвязать"
     )
 
 @dp.message(F.text)
@@ -314,27 +343,27 @@ async def on_msg(message: Message):
         if text_low == cmd or text_low.startswith(cmd + " "):
             set_bind(chat_id, thread_id, key)
             name = LOTTERIES[key][0]
-            await message.reply(f"✅ Ветка привязана к <b>{name}</b>.", parse_mode="HTML")
+            await message.reply(f"✅ Ветка привязана к {name}.")
             sig, res_text, err = await get_stoloto_result(key)
             if res_text:
                 await send_res(chat_id, thread_id, res_text)
                 if sig:
                     set_sig(key, sig)
             else:
-                await send_res(chat_id, thread_id, f"⚠️ Ошибка: <code>{err}</code>")
+                await send_res(chat_id, thread_id, f"⚠️ Ошибка: {err}")
             return
 
     if text_low == "!итог":
         key = get_bind(chat_id, thread_id)
         if not key:
-            await message.reply("⚠️ Сначала привяжите: <code>!кено</code> или <code>!топ</code>", parse_mode="HTML")
+            await message.reply("⚠️ Сначала привяжите: !кено или !топ")
             return
         msg = await message.reply("⏳ Загружаю...")
         sig, res_text, err = await get_stoloto_result(key)
         if not res_text:
-            await msg.edit_text(f"❌ Ошибка: <code>{err}</code>", parse_mode="HTML")
+            await msg.edit_text(f"❌ Ошибка: {err}")
             return
-        await msg.edit_text(res_text, parse_mode="HTML")
+        await msg.edit_text(res_text)
         if sig:
             set_sig(key, sig)
         return
@@ -342,7 +371,7 @@ async def on_msg(message: Message):
     if text_low == "!статус":
         key = get_bind(chat_id, thread_id)
         if key:
-            await message.reply(f"📌 Привязано: <b>{LOTTERIES[key][0]}</b>", parse_mode="HTML")
+            await message.reply(f"📌 Привязано: {LOTTERIES[key][0]}")
         else:
             await message.reply("Привязки нет.")
         return
