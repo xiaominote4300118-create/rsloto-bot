@@ -105,9 +105,8 @@ def set_last_sig(key: str, sig: str) -> None:
     d["last_sig"][key] = sig
     save_data(d)
 
-# ================== ПОЛУЧЕНИЕ С ДИАГНОСТИКОЙ ==================
+# ================== ПОЛУЧЕНИЕ ДАННЫХ ==================
 async def get_result(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    """Возвращает (sig, text, error_details)."""
     info = LOTTERIES[key]
     timeout = aiohttp.ClientTimeout(total=15)
 
@@ -136,17 +135,28 @@ async def get_result(key: str) -> Tuple[Optional[str], Optional[str], Optional[s
             return None, None, f"Нет ключа 'draws' в ответе: {str(data)[:150]}"
         draw = draws[0]
         draw_id = draw.get("drawNumber") or draw.get("number")
-        nums = draw.get("winningNumbers") or draw.get("numbers") or []
+        nums = (
+            draw.get("winningNumbers")
+            or draw.get("winningCombination")
+            or draw.get("numbers")
+            or []
+        )
     else:
         draws = data.get("draws") or data.get("items") or data.get("content") if isinstance(data, dict) else None
         if not draws:
             return None, None, f"Нет списка тиражей в ответе: {str(data)[:150]}"
         draw = draws[0]
         draw_id = draw.get("drawNumber") or draw.get("number") or draw.get("id")
-        nums = draw.get("winningNumbers") or draw.get("numbers") or draw.get("balls") or []
+        nums = (
+            draw.get("winningNumbers")
+            or draw.get("winningCombination")
+            or draw.get("numbers")
+            or draw.get("balls")
+            or []
+        )
 
     if not nums:
-        return None, None, f"Тираж найден, но нет чисел: {str(draw)[:150]}"
+        return None, None, f"Тираж найден, но нет чисел: {str(draw)[:200]}"
 
     sep = " - " if len(nums) <= 3 else ", "
     combo = sep.join(map(str, nums))
