@@ -42,7 +42,6 @@ HEADERS = {
 }
 
 # ================== ЛОТЕРЕИ ==================
-# (Название, эмодзи, провайдер, id_игры / product_id, URL архива для nloto)
 LOTTERIES = {
     "keno": ("Кено", "🎲", "stoloto", "keno2", ""),
     "top3": ("Топ-3", "🎲", "stoloto", "top3", ""),
@@ -264,6 +263,40 @@ async def fetch_json(session: aiohttp.ClientSession, url: str) -> Tuple[Optional
     except Exception as e:
         return None, f"{type(e).__name__}: {e}"
 
+def parse_stoloto_html_for_top3(html: str) -> Tuple[Optional[str], List[str]]:
+    """Парсит HTML-страницу архива Топ-3, извлекая последний тираж."""
+    soup = BeautifulSoup(html, "html.parser")
+    text = soup.get_text(" ", strip=True)
+
+    # Ищем номер тиража
+    draw_id = None
+    m_draw = re.search(r"Тираж\s*№?\s*(\d{5,7})", text, re.IGNORECASE)
+    if m_draw:
+        draw_id = m_draw.group(1)
+
+    # Ищем комбинацию чисел (Тур 1: ...)
+    nums: List[str] = []
+    m_combo = re.search(r"Тур\s*1[:\s]*([\d\s]+)", text, re.IGNORECASE)
+    if m_combo:
+        raw_nums = re.findall(r"\d", m_combo.group(1))
+        nums = [str(int(x)) for x in raw_nums[:3]]  # Берём первые 3 цифры
+
+    return draw_id, nums
+
+async def get_stoloto_html_result(session: aiohttp.ClientSession, gid: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    url = f"https://www.stoloto.ru/{gid}/archive/"
+    try:
+        async with session.get(url, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status == 200:
+                html = await r.text()
+                draw_id, nums = parse_stoloto_html_for_top3(html)
+                if nums:
+                    sig, text = build_result("top3", draw_id, nums)
+                    return sig, text, None
+    except Exception as e:
+        return None, None, str(e)
+    return None, None, "Не удалось распарсить HTML"
+
 async def get_result(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     name, emoji, prov, gid, archive_url = LOTTERIES[key]
 
@@ -297,8 +330,13 @@ async def get_result(key: str) -> Tuple[Optional[str], Optional[str], Optional[s
                     # Защита от кэша со старым тиражом (откат назад)
                     prev = get_last_draw(key)
                     if prev is not None and draw_id.isdigit() and int(draw_id) < prev:
-                        logging.warning(f"{key}: старый тираж {draw_id} < {prev}, повторяю запрос")
-                        await asyncio.sleep(1)
+                        logging.warning(f"{key}: API вернул старый тираж {draw_id} < {prev}. Пробую HTML-парсинг.")
+                        # Если это Топ-3, пробуем HTML-парсинг
+                        if gid == "top3":
+                            sig_h, text_h, err_h = await get_stoloto_html_result(session, "top3")
+                            if text_h:
+                                set_last_draw(key, draw_id)  # Обновляем последний тираж
+                                return sig_h, text_h, None
                         last_err = f"Кэш вернул старый тираж {draw_id}"
                         continue
 
