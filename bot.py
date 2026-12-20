@@ -29,15 +29,17 @@ HEADERS = {
 
 # ================== ЛОТЕРЕИ ==================
 LOTTERIES: Dict[str, dict] = {
+    # Столото
     "keno": {"name": "Кено", "emoji": "🎲", "provider": "stoloto", "game_id": "keno2"},
     "top3": {"name": "Топ-3", "emoji": "🎲", "provider": "stoloto", "game_id": "top3"},
     "rapido": {"name": "Рапидо", "emoji": "⚡", "provider": "stoloto", "game_id": "rapido"},
-    "fortune": {"name": "Фортуна", "emoji": "🍀", "provider": "nloto", "product_id": "104011"},
-    "trilogy": {"name": "Трилогия", "emoji": "🔺", "provider": "nloto", "product_id": "104012"},
-    "big8": {"name": "Большая 8", "emoji": "8️⃣", "provider": "nloto", "product_id": "104013"},
-    "super8": {"name": "Супер 8", "emoji": "🎱", "provider": "nloto", "product_id": "104014"},
-    "turnir": {"name": "Турнир", "emoji": "🏆", "provider": "nloto", "product_id": "104015"},
-    "colored": {"name": "Цветные шары", "emoji": "🎨", "provider": "nloto", "product_id": "104016"},
+    # Национальная лотерея (slug пробуем первым, числовой id — как резерв)
+    "fortune": {"name": "Фортуна", "emoji": "🍀", "provider": "nloto", "slug": "fortune", "product_id": "104011"},
+    "trilogy": {"name": "Трилогия", "emoji": "🔺", "provider": "nloto", "slug": "digital-trilogy", "product_id": "104012"},
+    "big8": {"name": "Большая 8", "emoji": "8️⃣", "provider": "nloto", "slug": "digital-8x20-big8", "product_id": "104013"},
+    "super8": {"name": "Супер 8", "emoji": "🎱", "provider": "nloto", "slug": "digital-8x20-super8-vgl2", "product_id": "104014"},
+    "turnir": {"name": "Турнир", "emoji": "🏆", "provider": "nloto", "slug": "turnir", "product_id": "104015"},
+    "colored": {"name": "Цветные шары", "emoji": "🎨", "provider": "nloto", "slug": "keno-colored_balls", "product_id": "104016"},
 }
 
 COMMANDS = {
@@ -105,70 +107,195 @@ def set_last_sig(key: str, sig: str) -> None:
     d["last_sig"][key] = sig
     save_data(d)
 
-# ================== ПОЛУЧЕНИЕ ДАННЫХ ==================
-async def get_result(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    info = LOTTERIES[key]
-    timeout = aiohttp.ClientTimeout(total=15)
+# ================== РАЗБОР ЧИСЕЛ ==================
+def normalize_numbers(raw) -> List[str]:
+    """Превращает ответ API в список чисел-строк."""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        out = []
+        for item in raw:
+            if isinstance(item, (int, str)):
+                s = str(item).strip()
+                if s.isdigit():
+                    out.append(s)
+            elif isinstance(item, dict):
+                for k in ("number", "ball", "value", "digit"):
+                    if k in item:
+                        out.append(str(item[k]))
+        return out
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        # Если строка вида "7,7,5,7..." или "7 7 5"
+        parts = re.findall(r"\d+", s)
+        return parts
+    return []
 
-    async with aiohttp.ClientSession() as session:
-        if info["provider"] == "stoloto":
-            url = f"https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game={info['game_id']}"
-            headers = dict(HEADERS)
-            headers["Gosloto-Partner"] = "bXMjXFRXZ3coWXh6R3s1NTdUX3dnWlBMLUxmdg"
-        else:
-            url = f"https://nloto.ru/api/v2/products/{info['product_id']}/draws/history?page=0&size=1"
-            headers = dict(HEADERS)
-            headers["Referer"] = "https://nloto.ru/"
+def extract_draw_and_nums(data: dict, provider: str) -> Tuple[Optional[str], List[str], Optional[str]]:
+    """Достаёт номер тиража и список чисел из ответа API."""
+    if not isinstance(data, dict):
+        return None, [], f"Ответ не JSON-объект: {str(data)[:150]}"
 
-        try:
-            async with session.get(url, headers=headers, timeout=timeout) as r:
-                if r.status != 200:
-                    body = await r.text()
-                    return None, None, f"HTTP {r.status}: {body[:150]}"
-                data = await r.json()
-        except Exception as e:
-            return None, None, f"Ошибка сети: {type(e).__name__}: {e}"
+    draws = data.get("draws") or data.get("items") or data.get("content") or data.get("data")
+    if isinstance(draws, dict):
+        draws = draws.get("draws") or draws.get("items") or draws.get("content")
+    if not draws or not isinstance(draws, list):
+        return None, [], f"Нет списка тиражей в ответе: {str(data)[:180]}"
 
-    if info["provider"] == "stoloto":
-        draws = data.get("draws") if isinstance(data, dict) else None
-        if not draws:
-            return None, None, f"Нет ключа 'draws' в ответе: {str(data)[:150]}"
-        draw = draws[0]
-        draw_id = draw.get("drawNumber") or draw.get("number")
-        nums = (
-            draw.get("winningNumbers")
-            or draw.get("winningCombination")
-            or draw.get("numbers")
-            or []
-        )
-    else:
-        draws = data.get("draws") or data.get("items") or data.get("content") if isinstance(data, dict) else None
-        if not draws:
-            return None, None, f"Нет списка тиражей в ответе: {str(data)[:150]}"
-        draw = draws[0]
-        draw_id = draw.get("drawNumber") or draw.get("number") or draw.get("id")
-        nums = (
-            draw.get("winningNumbers")
-            or draw.get("winningCombination")
-            or draw.get("numbers")
-            or draw.get("balls")
-            or []
-        )
+    draw = draws[0]
+    if not isinstance(draw, dict):
+        return None, [], f"Элемент тиража не объект: {str(draw)[:150]}"
 
+    draw_id = (
+        draw.get("drawNumber")
+        or draw.get("number")
+        or draw.get("drawId")
+        or draw.get("id")
+    )
+
+    nums_raw = (
+        draw.get("winningNumbers")
+        or draw.get("winningCombination")
+        or draw.get("numbers")
+        or draw.get("balls")
+        or draw.get("combination")
+        or draw.get("result")
+        or []
+    )
+    nums = normalize_numbers(nums_raw)
     if not nums:
-        return None, None, f"Тираж найден, но нет чисел: {str(draw)[:200]}"
+        return draw_id, [], f"Тираж найден, но нет чисел: {str(draw)[:200]}"
+    return str(draw_id) if draw_id is not None else None, nums, None
 
-    sep = " - " if len(nums) <= 3 else ", "
-    combo = sep.join(map(str, nums))
+# ================== ПОЛУЧЕНИЕ ДАННЫХ ==================
+async def fetch_json(session: aiohttp.ClientSession, url: str, headers: dict) -> Tuple[Optional[dict], Optional[str]]:
+    try:
+        async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status != 200:
+                body = await r.text()
+                return None, f"HTTP {r.status}: {body[:160]}"
+            return await r.json(), None
+    except Exception as e:
+        return None, f"Ошибка сети: {type(e).__name__}: {e}"
+
+async def resolve_nloto_product_id(session: aiohttp.ClientSession, info: dict) -> List[str]:
+    """Возвращает список кандидатов ID/slug для nloto."""
+    candidates = []
+    if info.get("slug"):
+        candidates.append(info["slug"])
+    if info.get("product_id"):
+        candidates.append(info["product_id"])
+
+    # Пробуем получить каталог продуктов nloto и найти по slug/названию
+    headers = dict(HEADERS)
+    headers["Referer"] = "https://nloto.ru/"
+    for cat_url in (
+        "https://nloto.ru/api/v2/products?size=200",
+        "https://nloto.ru/api/v2/products",
+        "https://nloto.ru/api/v2/catalog/products?size=200",
+    ):
+        data, _ = await fetch_json(session, cat_url, headers)
+        if not data:
+            continue
+        items = []
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            for k in ("content", "items", "products", "data", "result"):
+                if isinstance(data.get(k), list):
+                    items = data[k]
+                    break
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or item.get("productId") or item.get("code") or "")
+            item_slug = str(item.get("slug") or item.get("url") or item.get("alias") or "")
+            item_name = str(item.get("name") or item.get("title") or "").lower()
+            target_slug = (info.get("slug") or "").lower()
+            target_name = info["name"].lower()
+            if (target_slug and (target_slug in item_slug.lower() or target_slug == item_id.lower())) or (
+                target_name and target_name in item_name
+            ):
+                if item_id and item_id not in candidates:
+                    candidates.append(item_id)
+                if item_slug and item_slug not in candidates:
+                    candidates.append(item_slug)
+        if candidates:
+            break
+    return candidates
+
+async def get_nloto_result(session: aiohttp.ClientSession, key: str, info: dict) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    headers = dict(HEADERS)
+    headers["Referer"] = "https://nloto.ru/"
+
+    candidates = await resolve_nloto_product_id(session, info)
+    last_err = None
+
+    for cand in candidates:
+        for url in (
+            f"https://nloto.ru/api/v2/products/{cand}/draws/history?page=0&size=1",
+            f"https://nloto.ru/api/v2/products/{cand}/draws?page=0&size=1",
+        ):
+            data, err = await fetch_json(session, url, headers)
+            if err:
+                last_err = err
+                continue
+            draw_id, nums, parse_err = extract_draw_and_nums(data, "nloto")
+            if nums:
+                return build_result(key, info, draw_id, nums)
+            last_err = parse_err
+
+    return None, None, last_err or f"Не найдено для {info['name']}"
+
+async def get_stoloto_result(session: aiohttp.ClientSession, key: str, info: dict) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    url = f"https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game={info['game_id']}"
+    headers = dict(HEADERS)
+    headers["Gosloto-Partner"] = "bXMjXFRXZ3coWXh6R3s1NTdUX3dnWlBMLUxmdg"
+
+    data, err = await fetch_json(session, url, headers)
+    if err:
+        return None, None, err
+
+    draw_id, nums, parse_err = extract_draw_and_nums(data, "stoloto")
+    if not nums:
+        return None, None, parse_err
+
+    # Топ-3: берём первые 3 цифры (основная комбинация)
+    if info["game_id"] == "top3":
+        nums = nums[:3]
+
+    return build_result(key, info, draw_id, nums)
+
+def build_result(key: str, info: dict, draw_id: Optional[str], nums: List[str]) -> Tuple[str, str, None]:
     draw_str = f"№{draw_id}" if draw_id else "—"
-    sig = hashlib.sha256(f"{key}:{draw_id}:{','.join(map(str, nums))}".encode()).hexdigest()[:16]
 
+    if info.get("game_id") == "top3" and len(nums) >= 3:
+        # Топ-3: три цифры через дефис
+        combo = f"{nums[0]} - {nums[1]} - {nums[2]}"
+    elif info.get("game_id") == "keno2":
+        # Кено: столбец, по 1 числу в строке
+        combo = "\n".join(nums)
+    elif len(nums) <= 3:
+        combo = " - ".join(nums)
+    else:
+        combo = ", ".join(nums)
+
+    sig = hashlib.sha256(f"{key}:{draw_id}:{','.join(nums)}".encode()).hexdigest()[:16]
     text = (
         f"{info['emoji']} <b>{info['name']}</b>\n"
         f"Тираж: <b>{draw_str}</b>\n"
         f"<code>{combo}</code>"
     )
     return sig, text, None
+
+async def get_result(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    info = LOTTERIES[key]
+    async with aiohttp.ClientSession() as session:
+        if info["provider"] == "stoloto":
+            return await get_stoloto_result(session, key, info)
+        return await get_nloto_result(session, key, info)
 
 # ================== БОТ ==================
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
