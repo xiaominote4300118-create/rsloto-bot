@@ -11,10 +11,11 @@ import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message
+from bs4 import BeautifulSoup
 
 # ================== НАСТРОЙКИ ==================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "20"))
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "30"))
 DATA_FILE = "data.json"
 
 HEADERS = {
@@ -23,69 +24,65 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Mobile Safari/537.36"
     ),
+    "Accept": "application/json, text/plain, */*",
     "Accept-Language": "ru-RU,ru;q=0.9",
 }
 
 # ================== КОНФИГУРАЦИЯ ЛОТЕРЕЙ ==================
-# type: "stoloto_api" — используем API Столото
-# type: "nloto_api" — используем API Национальной лотереи
 LOTTERIES: Dict[str, dict] = {
-    # --- Столото ---
     "keno": {
         "name": "Кено",
         "emoji": "🎲",
-        "type": "stoloto_api",
-        "game": "keno2",
+        "provider": "stoloto",
+        "game_id": "keno2",
     },
     "top3": {
         "name": "Топ-3",
         "emoji": "🎲",
-        "type": "stoloto_api",
-        "game": "top3",
+        "provider": "stoloto",
+        "game_id": "top3",
     },
     "rapido": {
         "name": "Рапидо",
         "emoji": "⚡",
-        "type": "stoloto_api",
-        "game": "rapido",
+        "provider": "stoloto",
+        "game_id": "rapido",
     },
-    # --- Национальная лотерея ---
-    # ID продуктов могут меняться. При ошибке проверьте актуальный ID в веб-интерфейсе.
     "fortune": {
         "name": "Фортуна",
         "emoji": "🍀",
-        "type": "nloto_api",
-        "product_id": "104011",  # Пример. Замените на актуальный ID для "Фортуна"
+        "provider": "nloto",
+        "product_id": "104011",
     },
     "trilogy": {
         "name": "Трилогия",
         "emoji": "🔺",
-        "type": "nloto_api",
-        "product_id": "104012",  # Пример. Замените на актуальный ID
+        "provider": "nloto",
+        "product_id": "104012",
     },
     "big8": {
         "name": "Большая 8",
         "emoji": "8️⃣",
-        "type": "nloto_api",
-        "product_id": "104013",  # Пример. Замените на актуальный ID
+        "provider": "nloto",
+        "product_id": "104013",
     },
     "super8": {
         "name": "Супер 8",
         "emoji": "🎱",
-        "type": "nloto_api",
-        "product_id": "104014",  # Пример. Замените на актуальный ID
+        "provider": "nloto",
+        "product_id": "104014",
     },
     "turnir": {
         "name": "Турнир",
         "emoji": "🏆",
-        "type": "nloto_api",
-        "product_id": "104015",  # Пример. Замените на актуальный ID
+        "provider": "nloto",
+        "product_id": "104015",
     },
     "colored": {
         "name": "Цветные шары",
         "emoji": "🎨",
-        "type": "nloto_api",
-        "product_id": "104016",  # Пример. Замените на актуальный ID
+        "provider": "nloto",
+        "product_id": "104016",
     },
 }
 
@@ -163,73 +160,96 @@ def set_last_sig(key: str, sig: str) -> None:
     d["last_sig"][key] = sig
     save_data(d)
 
-# ================== ПОЛУЧЕНИЕ ДАННЫХ ЧЕРЕЗ API ==================
+# ================== ПОЛУЧЕНИЕ ДАННЫХ (С ПЕРЕБОРОМ ИСТОЧНИКОВ) ==================
 async def fetch_json(session: aiohttp.ClientSession, url: str) -> Optional[dict]:
     try:
         async with session.get(
-            url,
-            headers=HEADERS,
-            timeout=aiohttp.ClientTimeout(total=15),
-            allow_redirects=True,
+            url, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=20), allow_redirects=True
         ) as r:
             if r.status == 200:
                 return await r.json()
+            else:
+                logging.warning(f"HTTP {r.status} for {url}")
     except Exception as e:
-        logging.warning(f"API fetch error {url}: {e}")
+        logging.warning(f"JSON fetch error {url}: {e}")
     return None
 
-async def get_stoloto_result(session: aiohttp.ClientSession, game: str) -> Tuple[Optional[str], Optional[str]]:
-    url = f"https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game={game}"
+async def get_stoloto_from_api(session: aiohttp.ClientSession, game_id: str) -> Tuple[Optional[str], Optional[str]]:
+    """Пытается получить данные из известного API Столото."""
+    url = f"https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game={game_id}"
     data = await fetch_json(session, url)
-    if not data:
+    if not data or "draws" not in data or not data["draws"]:
         return None, None
-
-    draws = data.get("draws")
-    if not draws:
-        return None, None
-
-    draw = draws[0]
+    draw = data["draws"][0]
     draw_id = draw.get("drawNumber") or draw.get("number")
     nums = draw.get("winningNumbers") or draw.get("numbers") or []
     if not nums:
         return None, None
-
     sep = " - " if len(nums) <= 3 else ", "
     combo = sep.join(map(str, nums))
     draw_str = f"№{draw_id}" if draw_id else "—"
-    sig = hashlib.sha256(f"{game}:{draw_id}:{','.join(map(str, nums))}".encode()).hexdigest()[:16]
-
-    info = LOTTERIES.get(game, {})
+    sig = hashlib.sha256(f"{game_id}:{draw_id}:{','.join(map(str, nums))}".encode()).hexdigest()[:16]
+    info = next((v for k, v in LOTTERIES.items() if v.get("game_id") == game_id), {})
     text = (
-        f"{info.get('emoji', '🎲')} <b>{info.get('name', game)}</b>\n"
+        f"{info.get('emoji', '🎲')} <b>{info.get('name', game_id)}</b>\n"
         f"Тираж: <b>{draw_str}</b>\n"
         f"<code>{combo}</code>"
     )
     return sig, text
 
+async def get_stoloto_from_html(session: aiohttp.ClientSession, game_id: str) -> Tuple[Optional[str], Optional[str]]:
+    """Запасной вариант: парсинг HTML-страницы архива Столото."""
+    url = f"https://www.stoloto.ru/{game_id}/archive"
+    try:
+        async with session.get(url, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=20)) as r:
+            if r.status != 200:
+                return None, None
+            html = await r.text()
+    except Exception:
+        return None, None
+    soup = BeautifulSoup(html, "html.parser")
+    table = soup.find("table")
+    if not table:
+        return None, None
+    for row in table.find_all("tr")[1:6]:
+        cells = [c.get_text(" ", strip=True) for c in row.find_all(["td", "th"])]
+        if len(cells) < 2:
+            continue
+        draw_id_match = re.search(r"\d+", cells[0])
+        draw_id = draw_id_match.group(0) if draw_id_match else "—"
+        nums = re.findall(r"\b\d{1,2}\b", " ".join(cells[1:]))[:20]
+        if not nums:
+            continue
+        sep = " - " if len(nums) <= 3 else ", "
+        combo = sep.join(nums)
+        sig = hashlib.sha256(f"{game_id}:{draw_id}:{combo}".encode()).hexdigest()[:16]
+        info = next((v for k, v in LOTTERIES.items() if v.get("game_id") == game_id), {})
+        text = (
+            f"{info.get('emoji', '🎲')} <b>{info.get('name', game_id)}</b>\n"
+            f"Тираж: <b>№{draw_id}</b>\n"
+            f"<code>{combo}</code>"
+        )
+        return sig, text
+    return None, None
+
 async def get_nloto_result(session: aiohttp.ClientSession, product_id: str) -> Tuple[Optional[str], Optional[str]]:
+    """Пытается получить данные из API Национальной лотереи."""
     url = f"https://nloto.ru/api/v2/products/{product_id}/draws/history?page=0&size=1"
     data = await fetch_json(session, url)
     if not data:
         return None, None
-
-    # Структура ответа может отличаться. Ищем массив тиражей.
     draws = data.get("draws") or data.get("items") or data.get("content")
-    if not draws:
+    if not draws or not isinstance(draws, list):
         return None, None
-
     draw = draws[0]
     draw_id = draw.get("drawNumber") or draw.get("number") or draw.get("id")
     nums = draw.get("winningNumbers") or draw.get("numbers") or draw.get("balls") or []
     if not nums:
         return None, None
-
     sep = " - " if len(nums) <= 3 else ", "
     combo = sep.join(map(str, nums))
     draw_str = f"№{draw_id}" if draw_id else "—"
     sig = hashlib.sha256(f"{product_id}:{draw_id}:{','.join(map(str, nums))}".encode()).hexdigest()[:16]
-
-    # Найдем информацию о лотерее по product_id
     info = next((v for k, v in LOTTERIES.items() if v.get("product_id") == product_id), {})
     text = (
         f"{info.get('emoji', '🍀')} <b>{info.get('name', 'Лотерея')}</b>\n"
@@ -241,9 +261,14 @@ async def get_nloto_result(session: aiohttp.ClientSession, product_id: str) -> T
 async def get_result(key: str) -> Tuple[Optional[str], Optional[str]]:
     info = LOTTERIES[key]
     async with aiohttp.ClientSession() as session:
-        if info["type"] == "stoloto_api":
-            return await get_stoloto_result(session, info["game"])
-        elif info["type"] == "nloto_api":
+        if info["provider"] == "stoloto":
+            # Пробуем API, затем HTML-фолбэк
+            sig, text = await get_stoloto_from_api(session, info["game_id"])
+            if text:
+                return sig, text
+            logging.info(f"API Столото не сработал для {key}, пробую HTML-фолбэк...")
+            return await get_stoloto_from_html(session, info["game_id"])
+        elif info["provider"] == "nloto":
             return await get_nloto_result(session, info["product_id"])
     return None, None
 
@@ -309,7 +334,7 @@ async def handle_text(message: Message):
         msg = await message.reply("⏳ Загружаю...")
         sig, res_text = await get_result(key)
         if not res_text:
-            await msg.edit_text("❌ Не удалось получить результат.")
+            await msg.edit_text("❌ Не удалось получить результат. Проверьте логи.")
             return
         await msg.edit_text(res_text, parse_mode="HTML")
         if sig:
@@ -342,7 +367,7 @@ async def polling_loop():
                             await send_result(cid, tid or None, res_text)
                         except Exception as e:
                             logging.warning(f"Send {cid}:{tid}: {e}")
-                await asyncio.sleep(random.uniform(1.5, 3.0))
+                await asyncio.sleep(random.uniform(2, 4))
         except Exception as e:
             logging.error(f"Loop: {e}")
         await asyncio.sleep(CHECK_INTERVAL)
