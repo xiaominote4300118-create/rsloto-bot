@@ -12,7 +12,6 @@ import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message
-from bs4 import BeautifulSoup
 
 # ================== НАСТРОЙКИ ==================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -227,67 +226,19 @@ async def fetch_json(session: aiohttp.ClientSession, url: str) -> Optional[dict]
         logging.warning(f"JSON fetch error {url}: {e}")
     return None
 
-async def fetch_text(session: aiohttp.ClientSession, url: str) -> Optional[str]:
-    try:
-        sep = "&" if "?" in url else "?"
-        url_nc = f"{url}{sep}_={int(time.time() * 1000)}_{random.randint(1, 9999)}"
-        async with session.get(url_nc, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=15)) as r:
-            if r.status == 200:
-                return await r.text()
-    except Exception as e:
-        logging.warning(f"TEXT fetch error {url}: {e}")
-    return None
-
-def parse_html_json_draws(html: str) -> List[Tuple[int, str, List[str]]]:
-    """Ищет встроенный JSON с тиражами в HTML-странице архива."""
-    found = []
-    soup = BeautifulSoup(html, "html.parser")
-
-    # 1) Пробуем распарсить script-теги как JSON
-    for sc in soup.find_all("script"):
-        if not sc.string or len(sc.string) < 100:
-            continue
-        txt = sc.string.strip()
-        if txt.startswith("{") or txt.startswith("["):
-            try:
-                obj = json.loads(txt)
-                found.extend(extract_all_draws(obj))
-            except Exception:
-                pass
-
-    # 2) Regex-поиск пар "number" + "winningCombination" в скриптах
-    if not found:
-        all_txt = html
-        for m in re.finditer(r'"(?:number|drawNumber)"\s*:\s*"?(\d{5,7})"?', all_txt):
-            did = m.group(1)
-            window = all_txt[m.start(): m.start() + 2000]
-            cm = re.search(r'"winningCombination"\s*:\s*\[([^\]]+)\]', window)
-            if cm:
-                nums = clean_nums(cm.group(1))
-                if len(nums) >= 3:
-                    found.append((int(did), did, nums))
-    return found
-
 async def get_stoloto_result(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     name, emoji, gid = LOTTERIES[key]
     last_known = get_last_draw(key)
     candidates: List[Tuple[int, str, List[str]]] = []
 
     async with aiohttp.ClientSession() as session:
-        # 1) API v34 и v35, count=10 и count=1
+        # Запрашиваем несколько последних тиражей (count=10), чтобы обойти кэш
         for ver in ("v34", "v35"):
-            for count in (10, 5, 1):
-                url = f"https://www.stoloto.ru/p/api/mobile/api/{ver}/service/draws/archive?count={count}&game={gid}"
-                data = await fetch_json(session, url)
-                if data:
-                    candidates.extend(extract_all_draws(data))
-                await asyncio.sleep(0.2)
-
-        # 2) Резерв: HTML-страница архива + встроенный JSON
-        html_url = f"https://www.stoloto.ru/{gid}/archive"
-        html = await fetch_text(session, html_url)
-        if html:
-            candidates.extend(parse_html_json_draws(html))
+            url = f"https://www.stoloto.ru/p/api/mobile/api/{ver}/service/draws/archive?count=10&game={gid}"
+            data = await fetch_json(session, url)
+            if data:
+                candidates.extend(extract_all_draws(data))
+            await asyncio.sleep(0.2)
 
     if not candidates:
         return None, None, "Нет данных от Столото"
