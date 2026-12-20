@@ -23,7 +23,7 @@ except Exception:
     DATA_DIR = "."
 DATA_FILE = os.path.join(DATA_DIR, "data.json")
 
-# Заголовки как в рабочей версии (без no-cache)
+# ВАЖНО: без Device-Type, как в рабочей версии (272686 / 272689)
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
@@ -34,18 +34,11 @@ HEADERS = {
     "Accept-Language": "ru-RU,ru;q=0.9",
     "Referer": "https://www.stoloto.ru/",
     "Gosloto-Partner": "bXMjXFRXZ3coWXh6R3s1NTdUX3dnWlBMLUxmdg",
-    "Device-Type": "STOLOTO",
 }
 
 LOTTERIES = {
     "keno": ("Кено", "🎲", "keno2"),
     "top3": ("Топ-3", "🎲", "top3"),
-}
-
-# Минимально допустимый номер тиража (отсекает старый кэш 267755)
-MIN_DRAW = {
-    "keno": 333000,
-    "top3": 272000,
 }
 
 COMMANDS = {
@@ -115,17 +108,7 @@ def set_sig(key: str, sig: str) -> None:
     d["last_sig"][key] = sig
     save_data(d)
 
-def get_last_draw(key: str) -> Optional[int]:
-    v = load_data()["last_draw"].get(key)
-    return int(v) if str(v).isdigit() else None
-
-def set_last_draw(key: str, draw_id: str) -> None:
-    if str(draw_id).isdigit():
-        d = load_data()
-        d["last_draw"][key] = str(int(draw_id))
-        save_data(d)
-
-# ================== ЛОГИКА И ФОРМАТ ==================
+# ================== ЛОГИКА ==================
 def clean_nums(raw) -> List[str]:
     if not raw:
         return []
@@ -182,7 +165,7 @@ def build_result(key: str, draw_id: str, nums: List[str]) -> Tuple[str, str]:
     sig = hashlib.sha256(f"{key}:{draw_id}:{','.join(nums)}".encode()).hexdigest()[:16]
     return sig, text
 
-# ================== ЗАПРОС К API ==================
+# ================== ЗАПРОС К API v34 ==================
 async def fetch_draw(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     name, emoji, gid = LOTTERIES[key]
     url = f"https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game={gid}"
@@ -201,7 +184,7 @@ async def fetch_draw(key: str) -> Tuple[Optional[str], Optional[str], Optional[s
         return None, None, "Нет списка тиражей"
 
     draw = draws[0]
-    draw_id = str(draw.get("number") or draw.get("drawNumber") or draw.get("id") or "")
+    draw_id = str(draw.get("drawNumber") or draw.get("number") or draw.get("id") or "")
     nums = clean_nums(
         draw.get("winningCombination")
         or draw.get("winningNumbers")
@@ -212,12 +195,6 @@ async def fetch_draw(key: str) -> Tuple[Optional[str], Optional[str], Optional[s
     if not draw_id.isdigit() or not nums:
         return None, None, f"Нет данных в тираже: {str(draw)[:100]}"
 
-    # Отбрасываем старый кэш (например, 267755 для Топ-3)
-    min_allowed = MIN_DRAW.get(key, 0)
-    if int(draw_id) < min_allowed:
-        return None, None, f"Устаревший тираж {draw_id} (допустимо от {min_allowed})"
-
-    set_last_draw(key, draw_id)
     sig, text = build_result(key, draw_id, nums)
     return sig, text, None
 
