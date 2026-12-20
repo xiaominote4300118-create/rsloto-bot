@@ -11,7 +11,6 @@ import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message
-from bs4 import BeautifulSoup
 
 # ================== НАСТРОЙКИ ==================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -27,79 +26,66 @@ HEADERS = {
     "Accept-Language": "ru-RU,ru;q=0.9",
 }
 
-# ================== ЛОТЕРЕИ ==================
+# ================== КОНФИГУРАЦИЯ ЛОТЕРЕЙ ==================
+# type: "stoloto_api" — используем API Столото
+# type: "nloto_api" — используем API Национальной лотереи
 LOTTERIES: Dict[str, dict] = {
-    # Столото
+    # --- Столото ---
     "keno": {
         "name": "Кено",
         "emoji": "🎲",
-        "urls": [
-            "https://www.stoloto.ru/keno/archive",
-            "https://www.stoloto.ru/keno/",
-        ],
+        "type": "stoloto_api",
+        "game": "keno2",
     },
     "top3": {
         "name": "Топ-3",
         "emoji": "🎲",
-        "urls": [
-            "https://www.stoloto.ru/top3/archive",
-            "https://www.stoloto.ru/top3/",
-        ],
+        "type": "stoloto_api",
+        "game": "top3",
     },
     "rapido": {
         "name": "Рапидо",
         "emoji": "⚡",
-        "urls": [
-            "https://www.stoloto.ru/rapido/archive",
-            "https://www.stoloto.ru/rapido/",
-        ],
+        "type": "stoloto_api",
+        "game": "rapido",
     },
-    # Национальная лотерея
+    # --- Национальная лотерея ---
+    # ID продуктов могут меняться. При ошибке проверьте актуальный ID в веб-интерфейсе.
     "fortune": {
         "name": "Фортуна",
         "emoji": "🍀",
-        "urls": [
-            "https://nloto.ru/lottery/fortune",
-        ],
+        "type": "nloto_api",
+        "product_id": "104011",  # Пример. Замените на актуальный ID для "Фортуна"
     },
     "trilogy": {
         "name": "Трилогия",
         "emoji": "🔺",
-        "urls": [
-            "https://nloto.ru/lottery/digital-trilogy/history",
-            "https://nloto.ru/lottery/digital-trilogy",
-        ],
+        "type": "nloto_api",
+        "product_id": "104012",  # Пример. Замените на актуальный ID
     },
     "big8": {
         "name": "Большая 8",
         "emoji": "8️⃣",
-        "urls": [
-            "https://nloto.ru/lottery/digital-8x20-big8/history",
-            "https://nloto.ru/lottery/digital-8x20-big8",
-        ],
+        "type": "nloto_api",
+        "product_id": "104013",  # Пример. Замените на актуальный ID
     },
     "super8": {
         "name": "Супер 8",
         "emoji": "🎱",
-        "urls": [
-            "https://nloto.ru/lottery/digital-8x20-super8-vgl2/history",
-            "https://nloto.ru/lottery/digital-8x20-super8-vgl2",
-        ],
+        "type": "nloto_api",
+        "product_id": "104014",  # Пример. Замените на актуальный ID
     },
     "turnir": {
         "name": "Турнир",
         "emoji": "🏆",
-        "urls": [
-            "https://nloto.ru/lottery/turnir",
-        ],
+        "type": "nloto_api",
+        "product_id": "104015",  # Пример. Замените на актуальный ID
     },
     "colored": {
         "name": "Цветные шары",
         "emoji": "🎨",
-        "urls": [
-            "https://nloto.ru/lottery/keno-colored_balls/history",
-            "https://nloto.ru/lottery/keno-colored_balls",
-        ],
+        "type": "nloto_api",
+        "product_id": "104016",  # Пример. Замените на актуальный ID
     },
 }
 
@@ -132,23 +118,19 @@ def load_data() -> dict:
     except Exception:
         return {"bindings": {}, "last_sig": {}}
 
-
 def save_data(data: dict) -> None:
     tmp = DATA_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, DATA_FILE)
 
-
 def place_key(chat_id: int, thread_id: Optional[int]) -> str:
     return f"{chat_id}:{thread_id or 0}"
-
 
 def set_binding(chat_id: int, thread_id: Optional[int], key: str) -> None:
     d = load_data()
     d["bindings"][place_key(chat_id, thread_id)] = key
     save_data(d)
-
 
 def remove_binding(chat_id: int, thread_id: Optional[int]) -> bool:
     d = load_data()
@@ -159,10 +141,8 @@ def remove_binding(chat_id: int, thread_id: Optional[int]) -> bool:
         return True
     return False
 
-
 def get_binding(chat_id: int, thread_id: Optional[int]) -> Optional[str]:
     return load_data()["bindings"].get(place_key(chat_id, thread_id))
-
 
 def get_places_for_lottery(key: str) -> List[Tuple[int, int]]:
     res = []
@@ -175,96 +155,16 @@ def get_places_for_lottery(key: str) -> List[Tuple[int, int]]:
                 pass
     return res
 
-
 def get_last_sig(key: str) -> Optional[str]:
     return load_data()["last_sig"].get(key)
-
 
 def set_last_sig(key: str, sig: str) -> None:
     d = load_data()
     d["last_sig"][key] = sig
     save_data(d)
 
-
-# ================== ПАРСЕР ==================
-def extract_nums(s: str, limit: int = 20) -> List[str]:
-    return re.findall(r"\b(\d{1,2})\b", s)[:limit]
-
-
-def parse_json(html: str) -> Tuple[Optional[str], Optional[List[str]]]:
-    soup = BeautifulSoup(html, "html.parser")
-    chunks = []
-    nd = soup.find("script", id="__NEXT_DATA__")
-    if nd and nd.string:
-        chunks.append(nd.string)
-    for sc in soup.find_all("script"):
-        if sc.string and len(sc.string) > 50:
-            chunks.append(sc.string)
-
-    draw_pats = [
-        r'"(?:drawNumber|drawNo|drawId|edition|circulation|number)"\s*:\s*"?(\d+)"?',
-        r'"draw"\s*:\s*\{[^}]*?"number"\s*:\s*"?(\d+)"?',
-    ]
-    num_pats = [
-        r'"(?:winningNumbers|numbers|balls|combination|resultNumbers|winningCombination)"\s*:\s*\[([^\]]+)\]',
-    ]
-
-    for txt in chunks:
-        draw_id = None
-        nums = None
-        for p in draw_pats:
-            m = re.search(p, txt, re.I)
-            if m:
-                draw_id = m.group(1)
-                break
-        for p in num_pats:
-            m = re.search(p, txt, re.I)
-            if m:
-                found = re.findall(r"\d{1,2}", m.group(1))
-                if found:
-                    nums = found[:20]
-                    break
-        if draw_id or nums:
-            return draw_id, nums
-    return None, None
-
-
-def parse_html(html: str) -> Tuple[Optional[str], Optional[List[str]]]:
-    soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text(" ", strip=True)
-
-    draw_id = None
-    m = re.search(r"(?:Тираж|Тираж №|№)\s*(\d{3,})", text, re.I)
-    if m:
-        draw_id = m.group(1)
-
-    nums = None
-    m = re.search(
-        r"(?:Выигрышная комбинация|Выпавшие числа|Числа|Результат)[:\s]*([\d\s,]+)",
-        text,
-        re.I,
-    )
-    if m:
-        nums = extract_nums(m.group(1), 20)
-
-    if not nums:
-        table = soup.find("table")
-        if table:
-            for row in table.find_all("tr")[1:6]:
-                cells = [c.get_text(" ", strip=True) for c in row.find_all(["td", "th"])]
-                if len(cells) >= 2:
-                    cand = extract_nums(" ".join(cells[1:]), 20)
-                    if cand:
-                        nums = cand
-                        if not draw_id:
-                            dm = re.search(r"\d+", cells[0])
-                            if dm:
-                                draw_id = dm.group(0)
-                        break
-    return draw_id, nums
-
-
-async def fetch_html(session: aiohttp.ClientSession, url: str) -> Optional[str]:
+# ================== ПОЛУЧЕНИЕ ДАННЫХ ЧЕРЕЗ API ==================
+async def fetch_json(session: aiohttp.ClientSession, url: str) -> Optional[dict]:
     try:
         async with session.get(
             url,
@@ -273,65 +173,96 @@ async def fetch_html(session: aiohttp.ClientSession, url: str) -> Optional[str]:
             allow_redirects=True,
         ) as r:
             if r.status == 200:
-                return await r.text()
+                return await r.json()
     except Exception as e:
-        logging.warning(f"Fetch {url}: {e}")
+        logging.warning(f"API fetch error {url}: {e}")
     return None
 
+async def get_stoloto_result(session: aiohttp.ClientSession, game: str) -> Tuple[Optional[str], Optional[str]]:
+    url = f"https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game={game}"
+    data = await fetch_json(session, url)
+    if not data:
+        return None, None
+
+    draws = data.get("draws")
+    if not draws:
+        return None, None
+
+    draw = draws[0]
+    draw_id = draw.get("drawNumber") or draw.get("number")
+    nums = draw.get("winningNumbers") or draw.get("numbers") or []
+    if not nums:
+        return None, None
+
+    sep = " - " if len(nums) <= 3 else ", "
+    combo = sep.join(map(str, nums))
+    draw_str = f"№{draw_id}" if draw_id else "—"
+    sig = hashlib.sha256(f"{game}:{draw_id}:{','.join(map(str, nums))}".encode()).hexdigest()[:16]
+
+    info = LOTTERIES.get(game, {})
+    text = (
+        f"{info.get('emoji', '🎲')} <b>{info.get('name', game)}</b>\n"
+        f"Тираж: <b>{draw_str}</b>\n"
+        f"<code>{combo}</code>"
+    )
+    return sig, text
+
+async def get_nloto_result(session: aiohttp.ClientSession, product_id: str) -> Tuple[Optional[str], Optional[str]]:
+    url = f"https://nloto.ru/api/v2/products/{product_id}/draws/history?page=0&size=1"
+    data = await fetch_json(session, url)
+    if not data:
+        return None, None
+
+    # Структура ответа может отличаться. Ищем массив тиражей.
+    draws = data.get("draws") or data.get("items") or data.get("content")
+    if not draws:
+        return None, None
+
+    draw = draws[0]
+    draw_id = draw.get("drawNumber") or draw.get("number") or draw.get("id")
+    nums = draw.get("winningNumbers") or draw.get("numbers") or draw.get("balls") or []
+    if not nums:
+        return None, None
+
+    sep = " - " if len(nums) <= 3 else ", "
+    combo = sep.join(map(str, nums))
+    draw_str = f"№{draw_id}" if draw_id else "—"
+    sig = hashlib.sha256(f"{product_id}:{draw_id}:{','.join(map(str, nums))}".encode()).hexdigest()[:16]
+
+    # Найдем информацию о лотерее по product_id
+    info = next((v for k, v in LOTTERIES.items() if v.get("product_id") == product_id), {})
+    text = (
+        f"{info.get('emoji', '🍀')} <b>{info.get('name', 'Лотерея')}</b>\n"
+        f"Тираж: <b>{draw_str}</b>\n"
+        f"<code>{combo}</code>"
+    )
+    return sig, text
 
 async def get_result(key: str) -> Tuple[Optional[str], Optional[str]]:
     info = LOTTERIES[key]
     async with aiohttp.ClientSession() as session:
-        for url in info["urls"]:
-            html = await fetch_html(session, url)
-            if not html:
-                continue
-            draw_id, nums = parse_json(html)
-            if not nums:
-                d2, n2 = parse_html(html)
-                draw_id = draw_id or d2
-                nums = nums or n2
-            if not nums:
-                continue
-
-            sep = " - " if len(nums) <= 3 else ", "
-            combo = sep.join(nums)
-            draw_str = f"№{draw_id}" if draw_id else "—"
-            sig = hashlib.sha256(
-                f"{key}:{draw_id}:{','.join(nums)}".encode()
-            ).hexdigest()[:16]
-
-            text = (
-                f"{info['emoji']} <b>{info['name']}</b>\n"
-                f"Тираж: <b>{draw_str}</b>\n"
-                f"<code>{combo}</code>"
-            )
-            return sig, text
+        if info["type"] == "stoloto_api":
+            return await get_stoloto_result(session, info["game"])
+        elif info["type"] == "nloto_api":
+            return await get_nloto_result(session, info["product_id"])
     return None, None
 
-
 # ================== БОТ ==================
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
-)
-
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 if not BOT_TOKEN:
     raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-
 def get_thread_id(msg: Message) -> Optional[int]:
     return msg.message_thread_id if msg.is_topic_message else None
-
 
 async def send_result(chat_id: int, thread_id: Optional[int], text: str):
     kwargs = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     if thread_id:
         kwargs["message_thread_id"] = thread_id
     await bot.send_message(**kwargs)
-
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
@@ -345,7 +276,6 @@ async def cmd_start(message: Message):
         "Команды: <code>!итог</code>, <code>!статус</code>, <code>!отвязать</code>",
         parse_mode="HTML",
     )
-
 
 @dp.message(F.text)
 async def handle_text(message: Message):
@@ -368,19 +298,13 @@ async def handle_text(message: Message):
                 if sig:
                     set_last_sig(key, sig)
             else:
-                await send_result(
-                    chat_id,
-                    thread_id,
-                    "⚠️ Не удалось получить данные сейчас, попробуйте позже <code>!итог</code>.",
-                )
+                await send_result(chat_id, thread_id, "⚠️ Не удалось получить данные сейчас, попробуйте позже <code>!итог</code>.")
             return
 
     if text_low == "!итог":
         key = get_binding(chat_id, thread_id)
         if not key:
-            await message.reply(
-                "⚠️ Сначала привяжите: <code>!топ</code>", parse_mode="HTML"
-            )
+            await message.reply("⚠️ Сначала привяжите: <code>!топ</code>", parse_mode="HTML")
             return
         msg = await message.reply("⏳ Загружаю...")
         sig, res_text = await get_result(key)
@@ -395,21 +319,14 @@ async def handle_text(message: Message):
     if text_low == "!статус":
         key = get_binding(chat_id, thread_id)
         await message.reply(
-            f"📌 Привязано: <b>{LOTTERIES[key]['name']}</b>"
-            if key
-            else "Привязки нет.",
+            f"📌 Привязано: <b>{LOTTERIES[key]['name']}</b>" if key else "Привязки нет.",
             parse_mode="HTML",
         )
         return
 
     if text_low == "!отвязать":
-        await message.reply(
-            "🗑 Отвязано."
-            if remove_binding(chat_id, thread_id)
-            else "Привязки не было."
-        )
+        await message.reply("🗑 Отвязано." if remove_binding(chat_id, thread_id) else "Привязки не было.")
         return
-
 
 async def polling_loop():
     await asyncio.sleep(5)
@@ -430,11 +347,9 @@ async def polling_loop():
             logging.error(f"Loop: {e}")
         await asyncio.sleep(CHECK_INTERVAL)
 
-
 async def main():
     asyncio.create_task(polling_loop())
     await dp.start_polling(bot)
-
 
 if __name__ == "__main__":
     asyncio.run(main())
