@@ -11,6 +11,7 @@ import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message
+from bs4 import BeautifulSoup
 
 # ================== НАСТРОЙКИ ==================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -29,17 +30,39 @@ HEADERS = {
 
 # ================== ЛОТЕРЕИ ==================
 LOTTERIES: Dict[str, dict] = {
-    # Столото
     "keno": {"name": "Кено", "emoji": "🎲", "provider": "stoloto", "game_id": "keno2"},
     "top3": {"name": "Топ-3", "emoji": "🎲", "provider": "stoloto", "game_id": "top3"},
     "rapido": {"name": "Рапидо", "emoji": "⚡", "provider": "stoloto", "game_id": "rapido"},
-    # Национальная лотерея (slug пробуем первым, числовой id — как резерв)
-    "fortune": {"name": "Фортуна", "emoji": "🍀", "provider": "nloto", "slug": "fortune", "product_id": "104011"},
-    "trilogy": {"name": "Трилогия", "emoji": "🔺", "provider": "nloto", "slug": "digital-trilogy", "product_id": "104012"},
-    "big8": {"name": "Большая 8", "emoji": "8️⃣", "provider": "nloto", "slug": "digital-8x20-big8", "product_id": "104013"},
-    "super8": {"name": "Супер 8", "emoji": "🎱", "provider": "nloto", "slug": "digital-8x20-super8-vgl2", "product_id": "104014"},
-    "turnir": {"name": "Турнир", "emoji": "🏆", "provider": "nloto", "slug": "turnir", "product_id": "104015"},
-    "colored": {"name": "Цветные шары", "emoji": "🎨", "provider": "nloto", "slug": "keno-colored_balls", "product_id": "104016"},
+    "fortune": {
+        "name": "Фортуна", "emoji": "🍀", "provider": "nloto",
+        "product_id": "104011",
+        "archive_url": "https://nloto.ru/lottery/fortune/history",
+    },
+    "trilogy": {
+        "name": "Трилогия", "emoji": "🔺", "provider": "nloto",
+        "product_id": "104012",
+        "archive_url": "https://nloto.ru/lottery/digital-trilogy/history",
+    },
+    "big8": {
+        "name": "Большая 8", "emoji": "8️⃣", "provider": "nloto",
+        "product_id": "104013",
+        "archive_url": "https://nloto.ru/lottery/digital-8x20-big8/history",
+    },
+    "super8": {
+        "name": "Супер 8", "emoji": "🎱", "provider": "nloto",
+        "product_id": "104014",
+        "archive_url": "https://nloto.ru/lottery/digital-8x20-super8-vgl2/history",
+    },
+    "turnir": {
+        "name": "Турнир", "emoji": "🏆", "provider": "nloto",
+        "product_id": "104015",
+        "archive_url": "https://nloto.ru/lottery/turnir/history",
+    },
+    "colored": {
+        "name": "Цветные шары", "emoji": "🎨", "provider": "nloto",
+        "product_id": "104016",
+        "archive_url": "https://nloto.ru/lottery/keno-colored_balls/history",
+    },
 }
 
 COMMANDS = {
@@ -108,8 +131,13 @@ def set_last_sig(key: str, sig: str) -> None:
     save_data(d)
 
 # ================== РАЗБОР ЧИСЕЛ ==================
+def clean_num_str(s: str) -> str:
+    s = str(s).strip()
+    if s.isdigit():
+        return str(int(s))
+    return s
+
 def normalize_numbers(raw) -> List[str]:
-    """Превращает ответ API в список чисел-строк."""
     if not raw:
         return []
     if isinstance(raw, list):
@@ -118,35 +146,29 @@ def normalize_numbers(raw) -> List[str]:
             if isinstance(item, (int, str)):
                 s = str(item).strip()
                 if s.isdigit():
-                    out.append(s)
+                    out.append(clean_num_str(s))
             elif isinstance(item, dict):
                 for k in ("number", "ball", "value", "digit"):
                     if k in item:
-                        out.append(str(item[k]))
+                        out.append(clean_num_str(str(item[k])))
         return out
     if isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return []
-        # Если строка вида "7,7,5,7..." или "7 7 5"
-        parts = re.findall(r"\d+", s)
-        return parts
+        return [clean_num_str(x) for x in re.findall(r"\d+", raw.strip())]
     return []
 
-def extract_draw_and_nums(data: dict, provider: str) -> Tuple[Optional[str], List[str], Optional[str]]:
-    """Достаёт номер тиража и список чисел из ответа API."""
+def extract_draw_and_nums_from_json(data: dict) -> Tuple[Optional[str], List[str], Optional[str], dict]:
     if not isinstance(data, dict):
-        return None, [], f"Ответ не JSON-объект: {str(data)[:150]}"
+        return None, [], "Ответ не JSON-объект", {}
 
     draws = data.get("draws") or data.get("items") or data.get("content") or data.get("data")
     if isinstance(draws, dict):
         draws = draws.get("draws") or draws.get("items") or draws.get("content")
     if not draws or not isinstance(draws, list):
-        return None, [], f"Нет списка тиражей в ответе: {str(data)[:180]}"
+        return None, [], "Нет списка тиражей в JSON", {}
 
     draw = draws[0]
     if not isinstance(draw, dict):
-        return None, [], f"Элемент тиража не объект: {str(draw)[:150]}"
+        return None, [], "Элемент тиража не объект", {}
 
     draw_id = (
         draw.get("drawNumber")
@@ -161,13 +183,84 @@ def extract_draw_and_nums(data: dict, provider: str) -> Tuple[Optional[str], Lis
         or draw.get("numbers")
         or draw.get("balls")
         or draw.get("combination")
-        or draw.get("result")
         or []
     )
     nums = normalize_numbers(nums_raw)
     if not nums:
-        return draw_id, [], f"Тираж найден, но нет чисел: {str(draw)[:200]}"
-    return str(draw_id) if draw_id is not None else None, nums, None
+        return draw_id, [], "Тираж найден, но нет чисел", draw
+    return str(draw_id) if draw_id is not None else None, nums, None, draw
+
+def find_draws_in_json(obj) -> Tuple[Optional[str], List[str]]:
+    best_draw_id = None
+    best_nums: List[str] = []
+
+    def walk(x):
+        nonlocal best_draw_id, best_nums
+        if isinstance(x, dict):
+            draw_id = None
+            for k in ("drawNumber", "drawNo", "number", "edition", "drawId"):
+                if k in x and str(x[k]).isdigit():
+                    draw_id = str(x[k])
+                    break
+            nums_raw = None
+            for k in ("winningNumbers", "winningCombination", "numbers", "balls", "combination", "resultNumbers"):
+                if k in x and isinstance(x[k], list) and len(x[k]) >= 1:
+                    nums_raw = x[k]
+                    break
+            if nums_raw:
+                nums = normalize_numbers(nums_raw)
+                if len(nums) >= 3:
+                    if not best_nums or len(nums) >= len(best_nums):
+                        best_draw_id = draw_id
+                        best_nums = nums
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for item in x:
+                walk(item)
+
+    walk(obj)
+    return best_draw_id, best_nums
+
+def parse_nloto_html(html: str) -> Tuple[Optional[str], List[str]]:
+    soup = BeautifulSoup(html, "html.parser")
+
+    nd = soup.find("script", id="__NEXT_DATA__")
+    if nd and nd.string:
+        try:
+            payload = json.loads(nd.string)
+            draw_id, nums = find_draws_in_json(payload)
+            if nums:
+                return draw_id, nums
+        except Exception as e:
+            logging.warning(f"__NEXT_DATA__ parse error: {e}")
+
+    for sc in soup.find_all("script"):
+        if sc.string and len(sc.string) > 100 and ("draw" in sc.string.lower() or "winning" in sc.string.lower()):
+            try:
+                payload = json.loads(sc.string)
+                draw_id, nums = find_draws_in_json(payload)
+                if nums:
+                    return draw_id, nums
+            except Exception:
+                pass
+
+    text = soup.get_text(" ", strip=True)
+    draw_id = None
+    m_draw = re.search(r"Тираж\s*№?\s*(\d{4,7})", text, re.IGNORECASE)
+    if m_draw:
+        draw_id = m_draw.group(1)
+
+    nums: List[str] = []
+    m_combo = re.search(
+        r"(?:Выигрышная комбинация|Выпавшие числа|Первые выпавшие числа|Числа)[:\s]*([\d\s,;]+)",
+        text,
+        re.IGNORECASE,
+    )
+    if m_combo:
+        nums = [clean_num_str(x) for x in re.findall(r"\d{1,2}", m_combo.group(1))[:20]]
+
+    return draw_id, nums
 
 # ================== ПОЛУЧЕНИЕ ДАННЫХ ==================
 async def fetch_json(session: aiohttp.ClientSession, url: str, headers: dict) -> Tuple[Optional[dict], Optional[str]]:
@@ -175,79 +268,29 @@ async def fetch_json(session: aiohttp.ClientSession, url: str, headers: dict) ->
         async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
             if r.status != 200:
                 body = await r.text()
-                return None, f"HTTP {r.status}: {body[:160]}"
+                return None, f"HTTP {r.status}: {body[:140]}"
             return await r.json(), None
     except Exception as e:
         return None, f"Ошибка сети: {type(e).__name__}: {e}"
 
-async def resolve_nloto_product_id(session: aiohttp.ClientSession, info: dict) -> List[str]:
-    """Возвращает список кандидатов ID/slug для nloto."""
-    candidates = []
-    if info.get("slug"):
-        candidates.append(info["slug"])
-    if info.get("product_id"):
-        candidates.append(info["product_id"])
-
-    # Пробуем получить каталог продуктов nloto и найти по slug/названию
-    headers = dict(HEADERS)
-    headers["Referer"] = "https://nloto.ru/"
-    for cat_url in (
-        "https://nloto.ru/api/v2/products?size=200",
-        "https://nloto.ru/api/v2/products",
-        "https://nloto.ru/api/v2/catalog/products?size=200",
-    ):
-        data, _ = await fetch_json(session, cat_url, headers)
-        if not data:
-            continue
-        items = []
-        if isinstance(data, list):
-            items = data
-        elif isinstance(data, dict):
-            for k in ("content", "items", "products", "data", "result"):
-                if isinstance(data.get(k), list):
-                    items = data[k]
-                    break
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            item_id = str(item.get("id") or item.get("productId") or item.get("code") or "")
-            item_slug = str(item.get("slug") or item.get("url") or item.get("alias") or "")
-            item_name = str(item.get("name") or item.get("title") or "").lower()
-            target_slug = (info.get("slug") or "").lower()
-            target_name = info["name"].lower()
-            if (target_slug and (target_slug in item_slug.lower() or target_slug == item_id.lower())) or (
-                target_name and target_name in item_name
-            ):
-                if item_id and item_id not in candidates:
-                    candidates.append(item_id)
-                if item_slug and item_slug not in candidates:
-                    candidates.append(item_slug)
-        if candidates:
-            break
-    return candidates
-
 async def get_nloto_result(session: aiohttp.ClientSession, key: str, info: dict) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     headers = dict(HEADERS)
     headers["Referer"] = "https://nloto.ru/"
+    headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
 
-    candidates = await resolve_nloto_product_id(session, info)
-    last_err = None
+    archive_url = info.get("archive_url")
+    if archive_url:
+        try:
+            async with session.get(archive_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                if r.status == 200:
+                    html = await r.text()
+                    draw_id, nums = parse_nloto_html(html)
+                    if nums:
+                        return build_result(key, info, draw_id, nums)
+        except Exception as e:
+            logging.warning(f"HTML fetch error {archive_url}: {e}")
 
-    for cand in candidates:
-        for url in (
-            f"https://nloto.ru/api/v2/products/{cand}/draws/history?page=0&size=1",
-            f"https://nloto.ru/api/v2/products/{cand}/draws?page=0&size=1",
-        ):
-            data, err = await fetch_json(session, url, headers)
-            if err:
-                last_err = err
-                continue
-            draw_id, nums, parse_err = extract_draw_and_nums(data, "nloto")
-            if nums:
-                return build_result(key, info, draw_id, nums)
-            last_err = parse_err
-
-    return None, None, last_err or f"Не найдено для {info['name']}"
+    return None, None, f"Не удалось получить данные для {info['name']} ({archive_url})"
 
 async def get_stoloto_result(session: aiohttp.ClientSession, key: str, info: dict) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     url = f"https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game={info['game_id']}"
@@ -258,36 +301,100 @@ async def get_stoloto_result(session: aiohttp.ClientSession, key: str, info: dic
     if err:
         return None, None, err
 
-    draw_id, nums, parse_err = extract_draw_and_nums(data, "stoloto")
+    draw_id, nums, parse_err, draw_obj = extract_draw_and_nums_from_json(data)
     if not nums:
         return None, None, parse_err
 
-    # Топ-3: берём первые 3 цифры (основная комбинация)
-    if info["game_id"] == "top3":
-        nums = nums[:3]
+    return build_result(key, info, draw_id, nums, draw_obj)
 
-    return build_result(key, info, draw_id, nums)
+def extract_keno_label(draw_obj: Optional[dict], main20: List[str]) -> str:
+    # 1. Поиск готовой строки с "столбец" и "чёт" в ответе API
+    found = []
+    def walk(x):
+        if isinstance(x, dict):
+            for v in x.values():
+                if isinstance(v, str) and "столбец" in v.lower() and ("чёт" in v.lower()):
+                    found.append(v.strip())
+                walk(v)
+        elif isinstance(x, list):
+            for item in x:
+                walk(item)
+    if draw_obj:
+        walk(draw_obj)
+    if found:
+        return found[0]
 
-def build_result(key: str, info: dict, draw_id: Optional[str], nums: List[str]) -> Tuple[str, str, None]:
-    draw_str = f"№{draw_id}" if draw_id else "—"
+    ints = [int(n) for n in main20 if str(n).isdigit()]
 
-    if info.get("game_id") == "top3" and len(nums) >= 3:
-        # Топ-3: три цифры через дефис
-        combo = f"{nums[0]} - {nums[1]} - {nums[2]}"
-    elif info.get("game_id") == "keno2":
-        # Кено: столбец, по 1 числу в строке
-        combo = "\n".join(nums)
-    elif len(nums) <= 3:
-        combo = " - ".join(nums)
+    # 2. Больше чётных / нечётных
+    odd = sum(1 for n in ints if n % 2 == 1)
+    even = len(ints) - odd
+    if odd > even:
+        parity = "Больше нечётных"
+    elif even > odd:
+        parity = "Больше чётных"
     else:
-        combo = ", ".join(nums)
+        parity = "Поровну"
+
+    # 3. Номер столбца (1..10) по последней цифре чисел
+    col_val = None
+    if ints:
+        counts = {i: 0 for i in range(1, 11)}
+        for n in ints:
+            c = n % 10
+            if c == 0:
+                c = 10
+            counts[c] += 1
+        max_hits = max(counts.values())
+        best = [k for k, v in counts.items() if v == max_hits]
+        col_val = 10 if 10 in best else best[0]
+
+    if col_val:
+        return f"{parity} · Столбец {col_val}"
+    return parity
+
+def build_result(
+    key: str,
+    info: dict,
+    draw_id: Optional[str],
+    nums: List[str],
+    draw_obj: Optional[dict] = None
+) -> Tuple[str, str, None]:
+    draw_str = f"№{draw_id}" if draw_id else "—"
+    game_id = info.get("game_id")
+
+    if game_id == "top3":
+        combo = " - ".join(nums[:3])
+        text = (
+            f"{info['emoji']} <b>{info['name']}</b>\n"
+            f"Тираж: <b>{draw_str}</b>\n"
+            f"<code>{combo}</code>"
+        )
+
+    elif game_id == "keno2":
+        # Берём 20 основных чисел (без Тура 1)
+        main20 = nums[-20:] if len(nums) >= 20 else nums[:20]
+        row1 = " ".join(main20[:10])
+        row2 = " ".join(main20[10:20])
+        label = extract_keno_label(draw_obj, main20)
+
+        text = (
+            f"{info['emoji']} <b>{info['name']}</b>\n"
+            f"Тираж: <b>{draw_str}</b>\n"
+            f"{label}\n"
+            f"<code>{row1}</code>\n"
+            f"<code>{row2}</code>"
+        )
+
+    else:
+        combo = " - ".join(nums) if len(nums) <= 3 else " ".join(nums)
+        text = (
+            f"{info['emoji']} <b>{info['name']}</b>\n"
+            f"Тираж: <b>{draw_str}</b>\n"
+            f"<code>{combo}</code>"
+        )
 
     sig = hashlib.sha256(f"{key}:{draw_id}:{','.join(nums)}".encode()).hexdigest()[:16]
-    text = (
-        f"{info['emoji']} <b>{info['name']}</b>\n"
-        f"Тираж: <b>{draw_str}</b>\n"
-        f"<code>{combo}</code>"
-    )
     return sig, text, None
 
 async def get_result(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
