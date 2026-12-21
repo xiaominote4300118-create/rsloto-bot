@@ -23,7 +23,7 @@ except Exception:
     DATA_DIR = "."
 DATA_FILE = os.path.join(DATA_DIR, "data.json")
 
-# ВАЖНО: без Device-Type, как в рабочей версии (272686 / 272689)
+# Рабочие заголовки v34 (без Device-Type)
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
@@ -40,6 +40,8 @@ LOTTERIES = {
     "keno": ("Кено", "🎲", "keno2"),
     "top3": ("Топ-3", "🎲", "top3"),
 }
+
+ALL_KEYS = ("keno", "top3")
 
 COMMANDS = {
     "!кено": "keno",
@@ -72,9 +74,10 @@ def save_data(d: dict) -> None:
 def pkey(chat_id: int, thread_id: Optional[int]) -> str:
     return f"{chat_id}:{thread_id or 0}"
 
-def set_bind(chat_id: int, thread_id: Optional[int], key: str) -> None:
+def set_bind(chat_id: int, thread_id: Optional[int], val: str) -> None:
+    """val: 'keno', 'top3' или 'all'."""
     d = load_data()
-    d["bindings"][pkey(chat_id, thread_id)] = key
+    d["bindings"][pkey(chat_id, thread_id)] = val
     save_data(d)
 
 def get_bind(chat_id: int, thread_id: Optional[int]) -> Optional[str]:
@@ -90,9 +93,10 @@ def del_bind(chat_id: int, thread_id: Optional[int]) -> bool:
     return False
 
 def get_places(key: str) -> List[Tuple[int, int]]:
+    """Все места, куда нужно слать лотерею key (включая привязку 'all')."""
     res = []
-    for pk, lk in load_data()["bindings"].items():
-        if lk == key:
+    for pk, val in load_data()["bindings"].items():
+        if val == key or val == "all":
             try:
                 c, t = pk.split(":")
                 res.append((int(c), int(t)))
@@ -107,6 +111,16 @@ def set_sig(key: str, sig: str) -> None:
     d = load_data()
     d["last_sig"][key] = sig
     save_data(d)
+
+def get_last_draw(key: str) -> Optional[int]:
+    v = load_data()["last_draw"].get(key)
+    return int(v) if str(v).isdigit() else None
+
+def set_last_draw(key: str, draw_id: str) -> None:
+    if str(draw_id).isdigit():
+        d = load_data()
+        d["last_draw"][key] = str(int(draw_id))
+        save_data(d)
 
 # ================== ЛОГИКА ==================
 def clean_nums(raw) -> List[str]:
@@ -145,7 +159,8 @@ def calc_keno_label(main20: List[str]) -> str:
         counts[c] += 1
 
     mx = max(counts.values())
-    best_col = max(k for k, v in counts.items() if v == mx)
+    best_cols = sorted(k for k, v in counts.items() if v == mx)
+    best_col = best_cols[len(best_cols) // 2]
     return f"{parity} · Столбец {best_col}"
 
 def build_result(key: str, draw_id: str, nums: List[str]) -> Tuple[str, str]:
@@ -157,15 +172,17 @@ def build_result(key: str, draw_id: str, nums: List[str]) -> Tuple[str, str]:
         text = f"{emoji} {name}\nТираж: {did}\n{combo}"
     else:
         main20 = nums[-20:] if len(nums) >= 20 else nums[:20]
-        row1 = " ".join(main20[:10])
-        row2 = " ".join(main20[10:20])
-        label = calc_keno_label(main20)
+        main20_sorted = sorted(main20, key=lambda x: int(x))
+        main20_fmt = [f"{int(x):02d}" for x in main20_sorted]
+        row1 = " ".join(main20_fmt[:10])
+        row2 = " ".join(main20_fmt[10:20])
+        label = calc_keno_label(main20_sorted)
         text = f"{emoji} {name}\nТираж: {did}\n{label}\n{row1}\n{row2}"
 
     sig = hashlib.sha256(f"{key}:{draw_id}:{','.join(nums)}".encode()).hexdigest()[:16]
     return sig, text
 
-# ================== ЗАПРОС К API v34 ==================
+# ================== ЗАПРОС К API ==================
 async def fetch_draw(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     name, emoji, gid = LOTTERIES[key]
     url = f"https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game={gid}"
@@ -195,6 +212,11 @@ async def fetch_draw(key: str) -> Tuple[Optional[str], Optional[str], Optional[s
     if not draw_id.isdigit() or not nums:
         return None, None, f"Нет данных в тираже: {str(draw)[:100]}"
 
+    last = get_last_draw(key)
+    if last is not None and int(draw_id) < last:
+        return None, None, f"Кэш вернул старый тираж {draw_id} (ожидался >= {last})"
+
+    set_last_draw(key, draw_id)
     sig, text = build_result(key, draw_id, nums)
     return sig, text, None
 
@@ -215,16 +237,29 @@ async def send_res(chat_id: int, thread_id: Optional[int], text: str) -> None:
         kwargs["message_thread_id"] = thread_id
     await bot.send_message(**kwargs)
 
+async def send_by_key(key: str, chat_id: int, thread_id: Optional[int]) -> None:
+    sig, res_text, err = await fetch_draw(key)
+    if res_text:
+        await send_res(chat_id, thread_id, res_text)
+        if sig:
+            set_sig(key, sig)
+    else:
+        await send_res(chat_id, thread_id, f"⚠️ {LOTTERIES[key][0]}: {err}")
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     await message.answer(
         "👋 Бот результатов Топ-3 и Кено\n\n"
-        "В нужной ветке отправьте:\n"
-        "!топ или !топ3 — привязать Топ-3\n"
-        "!кено — привязать Кено\n\n"
-        "Проверка: !итог\n"
-        "Статус: !статус\n"
-        "Отвязать: !отвязать"
+        "Привязка по веткам (как раньше):\n"
+        "!кено — ветка только для Кено\n"
+        "!топ или !топ3 — ветка только для Топ-3\n\n"
+        "Если нужно всё в одной ветке / чате без веток:\n"
+        "!все (или !лотто) — привязать сразу Кено и Топ-3 сюда\n"
+        "!всеитоги — вывести итоги обеих лотерей прямо сейчас\n\n"
+        "Остальное:\n"
+        "!итог — итог привязанной сюда лотереи\n"
+        "!статус — что привязано\n"
+        "!отвязать — убрать привязку"
     )
 
 @dp.message(F.text)
@@ -233,44 +268,57 @@ async def on_msg(message: Message):
     chat_id = message.chat.id
     thread_id = tid(message)
 
+    # --- ОТДЕЛЬНАЯ ФУНКЦИЯ: все лотереи в одной ветке/чате ---
+    if text_low in ("!все", "!лотто", "!обе"):
+        set_bind(chat_id, thread_id, "all")
+        await message.reply("✅ Ветка/чат привязаны ко всем лотереям: Кено и Топ-3.")
+        for key in ALL_KEYS:
+            await send_by_key(key, chat_id, thread_id)
+        return
+
+    # --- РУЧНОЙ ВЫВОД ВСЕХ ИТОГОВ СРАЗУ ---
+    if text_low in ("!всеитоги", "!все_итоги"):
+        msg = await message.reply("⏳ Загружаю итоги Кено и Топ-3...")
+        await msg.delete()
+        for key in ALL_KEYS:
+            await send_by_key(key, chat_id, thread_id)
+        return
+
+    # --- ПРИВЯЗКА ОТДЕЛЬНОЙ ЛОТЕРЕИ (КАК РАНЬШЕ, ПЕРЕЗАПИСЫВАЕТ ВЕТКУ) ---
     for cmd, key in COMMANDS.items():
         if text_low == cmd or text_low.startswith(cmd + " "):
             set_bind(chat_id, thread_id, key)
             name = LOTTERIES[key][0]
             await message.reply(f"✅ Ветка привязана к {name}.")
-            sig, res_text, err = await fetch_draw(key)
-            if res_text:
-                await send_res(chat_id, thread_id, res_text)
-                if sig:
-                    set_sig(key, sig)
-            else:
-                await send_res(chat_id, thread_id, f"⚠️ Ошибка: {err}")
+            await send_by_key(key, chat_id, thread_id)
             return
 
+    # --- РУЧНОЙ ИТОГ ПО ПРИВЯЗКЕ ВЕТКИ ---
     if text_low == "!итог":
-        key = get_bind(chat_id, thread_id)
-        if not key:
-            await message.reply("⚠️ Сначала привяжите: !кено или !топ")
+        val = get_bind(chat_id, thread_id)
+        if not val:
+            await message.reply("⚠️ Сначала привяжите: !кено, !топ или !все")
             return
         msg = await message.reply("⏳ Загружаю...")
-        sig, res_text, err = await fetch_draw(key)
-        if not res_text:
-            await msg.edit_text(f"❌ Ошибка: {err}")
-            return
-        await msg.edit_text(res_text)
-        if sig:
-            set_sig(key, sig)
+        await msg.delete()
+        if val == "all":
+            for key in ALL_KEYS:
+                await send_by_key(key, chat_id, thread_id)
+        elif val in LOTTERIES:
+            await send_by_key(val, chat_id, thread_id)
         return
 
     if text_low == "!статус":
-        key = get_bind(chat_id, thread_id)
-        if key:
-            await message.reply(f"📌 Привязано: {LOTTERIES[key][0]}")
+        val = get_bind(chat_id, thread_id)
+        if val == "all":
+            await message.reply("📌 Привязано: все лотереи (Кено + Топ-3)")
+        elif val in LOTTERIES:
+            await message.reply(f"📌 Привязано: {LOTTERIES[val][0]}")
         else:
             await message.reply("Привязки нет.")
         return
 
-    if text_low == "!отвязать":
+    if text_low == "!отвязать" or text_low.startswith("!отвязать "):
         if del_bind(chat_id, thread_id):
             await message.reply("🗑 Привязка удалена.")
         else:
@@ -281,12 +329,14 @@ async def polling_loop():
     await asyncio.sleep(5)
     while True:
         try:
-            active = set(load_data()["bindings"].values())
-            for key in active:
+            for key in ALL_KEYS:
+                places = get_places(key)
+                if not places:
+                    continue
                 sig, res_text, err = await fetch_draw(key)
                 if sig and res_text and get_sig(key) != sig:
                     set_sig(key, sig)
-                    for cid, th in get_places(key):
+                    for cid, th in places:
                         try:
                             await send_res(cid, th or None, res_text)
                         except Exception as e:
