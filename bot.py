@@ -2,12 +2,11 @@ import asyncio
 import hashlib
 import json
 import logging
-import math
 import os
 import random
 import re
-from collections import Counter
-from typing import Any, List, Optional, Tuple
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -15,8 +14,17 @@ from aiogram.filters import CommandStart
 from aiogram.types import Message
 from bs4 import BeautifulSoup
 
+import nlloto
+
 # ================== НАСТРОЙКИ ==================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+BOT_TOKEN = (
+    os.getenv("BOT_TOKEN")
+    or os.getenv("TOKEN")
+    or os.getenv("API_TOKEN")
+    or os.getenv("TELEGRAM_BOT_TOKEN")
+    or ""
+).strip()
+
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "15"))
 
 DATA_DIR = os.getenv("DATA_DIR", "/app/data")
@@ -126,7 +134,7 @@ def set_last_draw(key: str, draw_id: str) -> None:
         d["last_draw"][key] = str(int(draw_id))
         save_data(d)
 
-# ================== ОФИЦИАЛЬНЫЕ ПАРАМЕТРЫ КЕНО ==================
+# ================== КЕНО: СТОЛБЕЦ / ЧЁТНОСТЬ ==================
 def normalize_parity(val: Any) -> Optional[str]:
     if val is None or isinstance(val, bool):
         return None
@@ -137,7 +145,7 @@ def normalize_parity(val: Any) -> Optional[str]:
         return "Больше нечётных"
     if "чёт" in s or "чет" in s or "even" in s:
         return "Больше чётных"
-    if "поровну" in s or "equal" in s:
+    if "поровну" in s:
         return "Поровну"
     return None
 
@@ -157,8 +165,7 @@ def parse_column(val: Any) -> Optional[int]:
     return None
 
 def extract_col_par_from_obj(obj: Any) -> Tuple[Optional[int], Optional[str]]:
-    col: Optional[int] = None
-    parity: Optional[str] = None
+    col, parity = None, None
 
     def walk(x: Any) -> None:
         nonlocal col, parity
@@ -167,16 +174,14 @@ def extract_col_par_from_obj(obj: Any) -> Tuple[Optional[int], Optional[str]]:
         if isinstance(x, dict):
             for k, v in x.items():
                 kl = str(k).lower()
-                if col is None:
-                    if any(w in kl for w in ("column", "col", "stolb", "stolbec", "bar", "line")):
-                        c = parse_column(v)
-                        if c:
-                            col = c
-                if parity is None:
-                    if any(w in kl for w in ("parity", "even", "odd", "chet", "чёт", "чет")):
-                        p = normalize_parity(v)
-                        if p:
-                            parity = p
+                if col is None and any(w in kl for w in ("column", "col", "stolb", "stolbec")):
+                    c = parse_column(v)
+                    if c:
+                        col = c
+                if parity is None and any(w in kl for w in ("parity", "even", "odd", "chet")):
+                    p = normalize_parity(v)
+                    if p:
+                        parity = p
                 if isinstance(v, str):
                     if col is None:
                         c = parse_column(v)
@@ -220,8 +225,7 @@ def extract_from_raw_window(raw: str, draw_id: str) -> Tuple[Optional[int], Opti
     if idx < 0:
         return None, None
     window = raw[max(0, idx - 1500): idx + 3500]
-    col = None
-    parity = None
+    col, parity = None, None
 
     for pat in (
         r'"[^"]*(?:column|col|stolb|stolbec)[^"]*"\s*:\s*"?(\d{1,2})"?',
@@ -256,10 +260,10 @@ def extract_from_scripts(html: str, draw_id: str) -> Tuple[Optional[int], Option
         txt = sc.string
         if not txt or len(txt) < 30:
             continue
-        txt_strip = txt.strip()
-        if txt_strip.startswith("{") or txt_strip.startswith("["):
+        t = txt.strip()
+        if t.startswith("{") or t.startswith("["):
             try:
-                obj = json.loads(txt_strip)
+                obj = json.loads(t)
                 d = find_draw_dict_in_json(obj, draw_id)
                 if d:
                     c, p = extract_col_par_from_obj(d)
@@ -360,7 +364,7 @@ def build_result(
     ).hexdigest()[:16]
     return sig, text
 
-# ================== ЗАПРОС ОДНОГО ТИРАЖА ==================
+# ================== ЗАПРОС ТИРАЖА ==================
 async def fetch_draw(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     name, emoji, gid = LOTTERIES[key]
     url = f"https://www.stoloto.ru/p/api/mobile/api/v34/service/draws/archive?count=1&game={gid}"
@@ -392,8 +396,7 @@ async def fetch_draw(key: str) -> Tuple[Optional[str], Optional[str], Optional[s
             if last is not None and int(draw_id) < last:
                 return None, None, f"Кэш вернул старый тираж {draw_id} (ожидался >= {last})"
 
-            col = None
-            parity = None
+            col, parity = None, None
             if key == "keno":
                 col, parity = await fetch_official_keno_params(session, draw_id, draw)
 
@@ -414,11 +417,9 @@ async def fetch_archive(key: str, count: int = 20) -> List[Tuple[str, List[str]]
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=HEADERS, timeout=aiohttp.ClientTimeout(total=20)) as r:
                 if r.status != 200:
-                    logging.warning(f"Archive HTTP {r.status} for {key}")
                     return result
                 data = await r.json()
-    except Exception as e:
-        logging.warning(f"Archive fetch error {key}: {e}")
+    except Exception:
         return result
 
     draws = data.get("draws") if isinstance(data, dict) else None
@@ -453,52 +454,100 @@ def format_archive(key: str, draws: List[Tuple[str, List[str]]]) -> str:
             lines.append(f"№{draw_id}: " + " ".join(main20_fmt))
     return "\n".join(lines)
 
-# ================== НЕЙРО-ПОДОБНАЯ ГЕНЕРАЦИЯ ==================
-def softmax_pick(items: List[Tuple[Any, float]], k: int, temp: float = 1.0) -> List[Any]:
-    """Выбирает k разных элементов по весам (softmax) без повторов."""
-    if not items:
-        return []
-    picked = []
-    pool = list(items)
-    while pool and len(picked) < k:
-        max_s = max(s for _, s in pool)
-        exps = [(x, math.exp((s - max_s) / max(temp, 0.05))) for x, s in pool]
-        total = sum(w for _, w in exps)
-        r = random.random() * total
-        acc = 0.0
-        chosen_idx = 0
-        for i, (_, w) in enumerate(exps):
-            acc += w
-            if acc >= r:
-                chosen_idx = i
-                break
-        x, _ = pool.pop(chosen_idx)
-        picked.append(x)
-    return picked
+# ================== КОМБИНАЦИИ ==================
+def generate_keno_combos(draws: List[Tuple[str, List[str]]]) -> str:
+    if not draws:
+        return "⚠️ Архив Кено пуст."
 
-# ---------- ТОП-3 ----------
-def generate_smart_top3_combos(draws: List[Tuple[str, List[str]]]) -> str:
+    sets = []
+    for _, nums in draws[:50]:
+        main20 = nums[-20:] if len(nums) >= 20 else nums[:20]
+        s = {int(x) for x in main20 if str(x).isdigit() and 1 <= int(x) <= 80}
+        if len(s) >= 10:
+            sets.append(frozenset(s))
+
+    if not sets:
+        return "⚠️ Нет корректных данных в архиве Кено."
+
+    freq = Counter()
+    last_seen = {n: 999 for n in range(1, 81)}
+    for idx, s in enumerate(sets):
+        for n in s:
+            freq[n] += 1
+            if last_seen[n] == 999:
+                last_seen[n] = idx
+
+    total = len(sets)
+    mean_sum = sum(sum(s) for s in sets) / total
+
+    def pick_combo(mode: str, forbidden: List[set]) -> List[int]:
+        scored = []
+        for _ in range(30):
+            scored = []
+            for n in range(1, 81):
+                f = freq[n] / total
+                gap = min(1.0, last_seen[n] / total)
+                if mode == "hot":
+                    sc = 2.0 * f + 0.6 * gap
+                elif mode == "cold":
+                    sc = 1.0 * f + 2.0 * gap
+                else:
+                    sc = 1.4 * f + 1.2 * gap
+                sc += random.uniform(0, 0.25)
+                scored.append((n, sc))
+            scored.sort(key=lambda x: x[1], reverse=True)
+
+            chosen = [n for n, _ in scored[:10]]
+            chosen_set = set(chosen)
+
+            if any(chosen_set.issubset(s) for s in sets):
+                continue
+            odd = sum(1 for x in chosen if x % 2 == 1)
+            if odd < 4 or odd > 6:
+                continue
+            if abs(sum(chosen) - mean_sum) > 90:
+                continue
+            if any(len(chosen_set & prev) > 3 for prev in forbidden):
+                continue
+            return sorted(chosen)
+
+        return sorted(n for n, _ in scored[:10])
+
+    c1 = pick_combo("hot", [])
+    c2 = pick_combo("cold", [set(c1)])
+    c3 = pick_combo("balanced", [set(c1), set(c2)])
+
+    def fmt(c: List[int]) -> str:
+        return " ".join(f"{x:02d}" for x in c)
+
+    return (
+        f"🎲 Кено — 3 комбинации (анализ {total} тиражей):\n"
+        f"1) Горячая: {fmt(c1)}\n"
+        f"2) Возврат: {fmt(c2)}\n"
+        f"3) Баланс: {fmt(c3)}"
+    )
+
+def generate_top3_combos(draws: List[Tuple[str, List[str]]]) -> str:
     if not draws:
         return "⚠️ Архив Топ-3 пуст."
 
-    seqs: List[Tuple[int, int, int]] = []
+    seqs = []
     for _, nums in draws[:50]:
         ds = [int(x) for x in nums[:3] if str(x).isdigit() and 0 <= int(x) <= 9]
         if len(ds) == 3:
-            seqs.append((ds[0], ds[1], ds[2]))
+            seqs.append(tuple(ds))
 
     if not seqs:
-        return "⚠️ В архиве не нашлось полных комбинаций Топ-3."
+        return "⚠️ Нет корректных данных в архиве Топ-3."
 
     archive_set = set(seqs)
-    recent_set = set(seqs[:8])
+    recent_set = set(seqs[:10])
+    total = len(seqs)
 
     pos_freq = [Counter() for _ in range(3)]
     pos_last = [{d: 999 for d in range(10)} for _ in range(3)]
     pair12 = Counter()
     pair23 = Counter()
-    sum_freq = Counter()
-    parity_freq = Counter()
 
     for idx, (a, b, c) in enumerate(seqs):
         for p, d in enumerate((a, b, c)):
@@ -507,232 +556,83 @@ def generate_smart_top3_combos(draws: List[Tuple[str, List[str]]]) -> str:
                 pos_last[p][d] = idx
         pair12[(a, b)] += 1
         pair23[(b, c)] += 1
-        sum_freq[a + b + c] += 1
-        odd = sum(1 for x in (a, b, c) if x % 2 == 1)
-        parity_freq[odd] += 1
 
-    total = len(seqs)
     mean_sum = sum(a + b + c for a, b, c in seqs) / total
+    all_combos = [(a, b, c) for a in range(10) for b in range(10) for c in range(10)]
 
-    def score_combo(combo: Tuple[int, int, int], mode: str) -> float:
-        a, b, c = combo
-        if combo in archive_set:
+    def score(cb: Tuple[int, int, int], mode: str) -> float:
+        a, b, c = cb
+        if cb in archive_set:
             return -1e9
-        penalty = -4.0 if combo in recent_set else 0.0
-        # запрет унылых комбо типа 0-0-0 / 9-9-9 в большинстве случаев
+        pen = -4.0 if cb in recent_set else 0.0
         if a == b == c:
-            penalty -= 3.0
+            pen -= 3.0
 
         f_sum = (pos_freq[0][a] + pos_freq[1][b] + pos_freq[2][c]) / max(1, 3 * total)
         last_avg = (pos_last[0][a] + pos_last[1][b] + pos_last[2][c]) / 3.0
         gap = min(1.0, last_avg / max(1, total))
         corr = (pair12[(a, b)] + pair23[(b, c)]) / max(1, total)
         sum_pen = abs((a + b + c) - mean_sum) / 10.0
-        odd = sum(1 for x in (a, b, c) if x % 2 == 1)
+        odd = sum(1 for x in cb if x % 2 == 1)
         par_bonus = 0.25 if odd in (1, 2) else -0.25
-        uniq_bonus = 0.15 if len({a, b, c}) == 3 else -0.1
+        uniq = 0.15 if len({a, b, c}) == 3 else -0.1
 
         if mode == "neuro":
-            # баланс: частота + переходы + забытость + сумма
-            return (
-                2.2 * f_sum
-                + 1.4 * corr
-                + 0.9 * gap
-                - 1.2 * sum_pen
-                + par_bonus
-                + uniq_bonus
-                + penalty
-            )
-        elif mode == "return":
-            # упор на давно не выпадавшие позиции, но с адекватной частотой и суммой
-            return (
-                1.0 * f_sum
-                + 2.0 * gap
-                - 0.8 * sum_pen
-                + 0.4 * corr
-                + par_bonus
-                + penalty
-            )
-        else:  # "markov"
-            # упор на переходы и красивую сумму/чётность
-            return (
-                1.3 * f_sum
-                + 2.3 * corr
-                - 0.7 * sum_pen
-                + 0.5 * gap
-                + par_bonus
-                + uniq_bonus
-                + penalty
-            )
+            return 2.2 * f_sum + 1.4 * corr + 0.9 * gap - 1.2 * sum_pen + par_bonus + uniq + pen
+        if mode == "return":
+            return 1.0 * f_sum + 2.0 * gap - 0.8 * sum_pen + 0.4 * corr + par_bonus + pen
+        return 1.3 * f_sum + 2.3 * corr - 0.7 * sum_pen + 0.5 * gap + par_bonus + uniq + pen
 
-    all_combos = [(a, b, c) for a in range(10) for b in range(10) for c in range(10)]
-
-    def pick_3_with_diversity(mode: str, temp: float) -> List[Tuple[int, int, int]]:
-        scored = [(cb, score_combo(cb, mode)) for cb in all_combos if cb not in archive_set]
+    def pick_one(mode: str, used: set) -> Tuple[int, int, int]:
+        scored = [(cb, score(cb, mode)) for cb in all_combos if cb not in archive_set and cb not in used]
         scored.sort(key=lambda x: x[1], reverse=True)
-        top_pool = scored[:80]
-        chosen: List[Tuple[int, int, int]] = []
-        for _ in range(5):
-            c = softmax_pick(top_pool, 1, temp)[0]
-            chosen.append(c)
-            top_pool = [
-                (cb, sc)
-                for cb, sc in top_pool
-                if cb != c
-                and sum(1 for x, y in zip(cb, c) if x == y) <= 1  # не совпадает больше чем по 1 позиции
-                and len(set(cb) & set(c)) <= 1
-            ]
-            if len(chosen) == 3:
-                break
-        # fallback
-        idx = 0
-        while len(chosen) < 3 and idx < len(scored):
-            cb = scored[idx][0]
-            idx += 1
-            if cb not in chosen and all(
-                sum(1 for x, y in zip(cb, ch) if x == y) <= 1 for ch in chosen
-            ):
-                chosen.append(cb)
-        return chosen
+        top = scored[:30]
+        if not top:
+            return (0, 0, 0)
+        weights = [max(0.01, sc - top[0][1] + 0.6) for _, sc in top]
+        return random.choices([cb for cb, _ in top], weights=weights, k=1)[0]
 
-    neuro = pick_3_with_diversity("neuro", 0.85)
-    ret = pick_3_with_diversity("return", 0.9)
-    markov = pick_3_with_diversity("markov", 0.8)
-
-    # если случайно совпали между ветками — заменяем
-    used = set()
-    final = []
-    for group in (neuro, ret, markov):
-        for c in group:
-            if c not in used:
-                final.append(c)
-                used.add(c)
-                break
-    while len(final) < 3:
-        for cb, _ in sorted(
-            [(cb, score_combo(cb, "neuro")) for cb in all_combos], key=lambda x: x[1], reverse=True
-        ):
-            if cb not in used and cb not in archive_set:
-                final.append(cb)
-                used.add(cb)
-                break
-
-    name, emoji, _ = LOTTERIES["top3"]
+    c1 = pick_one("neuro", set())
+    c2 = pick_one("return", {c1})
+    c3 = pick_one("markov", {c1, c2})
 
     def fmt(c):
         return f"{c[0]} - {c[1]} - {c[2]}"
 
     return (
-        f"{emoji} {name} — 3 комбинации (анализ {total} тиражей, без повторов из архива):\n"
-        f"1) Нейро-прогноз: {fmt(final[0])}\n"
-        f"2) Возврат: {fmt(final[1])}\n"
-        f"3) Марков-баланс: {fmt(final[2])}"
-    )
-
-# ---------- КЕНО ----------
-def generate_smart_keno_combos(draws: List[Tuple[str, List[str]]]) -> str:
-    if not draws:
-        return "⚠️ Архив Кено пуст."
-
-    main_sets: List[frozenset] = []
-    for _, nums in draws[:50]:
-        main20 = nums[-20:] if len(nums) >= 20 else nums[:20]
-        ints = {int(x) for x in main20 if str(x).isdigit() and 1 <= int(x) <= 80}
-        if len(ints) >= 10:
-            main_sets.append(frozenset(ints))
-
-    if not main_sets:
-        return "⚠️ В архиве Кено нет корректных данных."
-
-    freq = Counter()
-    last_seen = {n: 999 for n in range(1, 81)}
-    col_freq = {c: Counter() for c in range(1, 11)}
-
-    for idx, s in enumerate(main_sets):
-        for n in s:
-            freq[n] += 1
-            if last_seen[n] == 999:
-                last_seen[n] = idx
-            c = n % 10 or 10
-            col_freq[c][n] += 1
-
-    total = len(main_sets)
-    mean_sum = sum(sum(s) for s in main_sets) / total
-
-    def score_number(n: int, mode: str) -> float:
-        f = freq[n] / max(1, total)
-        gap = min(1.0, last_seen[n] / max(1, total))
-        if mode == "hot":
-            return 2.0 * f + 0.6 * gap
-        elif mode == "return":
-            return 1.0 * f + 1.9 * gap
-        else:
-            return 1.4 * f + 1.1 * gap
-
-    def pick_set(mode: str, temp: float, forbidden_overlap: List[set]) -> List[int]:
-        scored = [(n, score_number(n, mode)) for n in range(1, 81)]
-        scored.sort(key=lambda x: x[1], reverse=True)
-        for _ in range(20):
-            chosen: List[int] = []
-            pool = list(scored[:55])
-            while len(chosen) < 10 and pool:
-                top = [(n, sc) for n, sc in pool]
-                n = softmax_pick(top, 1, temp)[0]
-                chosen.append(n)
-                pool = [(x, sc) for x, sc in pool if x != n]
-            chosen_set = set(chosen)
-            # проверки: не совпадает целиком с тиражом из архива
-            if any(chosen_set.issubset(s) for s in main_sets):
-                continue
-            # баланс чёт/нечет
-            odd = sum(1 for x in chosen if x % 2 == 1)
-            if odd < 4 or odd > 6:
-                continue
-            # сумма рядом со средней
-            if abs(sum(chosen) - mean_sum) > 90:
-                continue
-            # разнообразие между выданными комбо
-            if any(len(chosen_set & prev) > 3 for prev in forbidden_overlap):
-                continue
-            return sorted(chosen)
-        # fallback
-        return sorted(n for n, _ in scored[:10])
-
-    combos = []
-    prev_sets: List[set] = []
-    for mode, temp in (("hot", 0.85), ("return", 0.9), ("balanced", 0.8)):
-        c = pick_set(mode, temp, prev_sets)
-        combos.append(c)
-        prev_sets.append(set(c))
-
-    name, emoji, _ = LOTTERIES["keno"]
-
-    def fmt(c):
-        return " ".join(f"{x:02d}" for x in c)
-
-    return (
-        f"{emoji} {name} — 3 комбинации (анализ {total} тиражей, без повторов из архива):\n"
-        f"1) Нейро-баланс: {fmt(combos[0])}\n"
-        f"2) Возврат: {fmt(combos[1])}\n"
-        f"3) Смешанная: {fmt(combos[2])}"
+        f"🎲 Топ-3 — 3 комбинации (анализ {total} тиражей):\n"
+        f"1) Нейро-прогноз: {fmt(c1)}\n"
+        f"2) Возврат: {fmt(c2)}\n"
+        f"3) Марков-баланс: {fmt(c3)}"
     )
 
 async def generate_smart_combos(key: str) -> str:
     draws = await fetch_archive(key, 50)
     if key == "keno":
-        return generate_smart_keno_combos(draws)
-    return generate_smart_top3_combos(draws)
+        return generate_keno_combos(draws)
+    return generate_top3_combos(draws)
 
 # ================== БОТ ==================
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 if not BOT_TOKEN:
-    raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
+    raise RuntimeError("Не задан токен бота!")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
 def tid(msg: Message) -> Optional[int]:
     return msg.message_thread_id if msg.is_topic_message else None
+
+def clean_cmd(text: str) -> str:
+    parts = text.strip().lower().split()
+    if not parts:
+        return ""
+    first = parts[0].split("@")[0]
+    if first.startswith("/"):
+        first = "!" + first[1:]
+    if len(parts) > 1:
+        return first + " " + " ".join(parts[1:])
+    return first
 
 async def send_res(chat_id: int, thread_id: Optional[int], text: str) -> None:
     kwargs = {"chat_id": chat_id, "text": text}
@@ -741,16 +641,13 @@ async def send_res(chat_id: int, thread_id: Optional[int], text: str) -> None:
     await bot.send_message(**kwargs)
 
 async def send_long(chat_id: int, thread_id: Optional[int], text: str) -> None:
-    parts = []
     while len(text) > 3900:
         cut = text.rfind("\n", 0, 3900)
         if cut == -1:
             cut = 3900
-        parts.append(text[:cut])
+        await send_res(chat_id, thread_id, text[:cut])
         text = text[cut:].lstrip("\n")
-    parts.append(text)
-    for p in parts:
-        await send_res(chat_id, thread_id, p)
+    await send_res(chat_id, thread_id, text)
 
 async def send_by_key(key: str, chat_id: int, thread_id: Optional[int]) -> None:
     sig, res_text, err = await fetch_draw(key)
@@ -764,34 +661,39 @@ async def send_by_key(key: str, chat_id: int, thread_id: Optional[int]) -> None:
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     await message.answer(
-        "👋 Бот результатов Топ-3 и Кено\n\n"
-        "По веткам:\n"
+        "👋 Бот результатов лотерей\n\n"
+        "Столото:\n"
         "!кено — ветка Кено\n"
         "!топ или !топ3 — ветка Топ-3\n"
-        "!все или !све (или !лотто) — привязать обе лотереи в одну ветку/чат\n"
-        "!всеитоги — показать оба итога сейчас\n\n"
-        "Архив и нейро-комбинации:\n"
-        "!архивК (или !архивК 50) — архив Кено\n"
-        "!архивТ (или !архивТ 50) — архив Топ-3\n"
-        "!архив — архив для привязанной лотереи\n"
-        "!комбаК — 3 умные комбинации Кено\n"
-        "!комбаТ — 3 умные комбинации Топ-3\n"
-        "!комба — для привязанной лотереи\n\n"
-        "Ещё:\n"
-        "!итог — итог привязанной лотереи\n"
-        "!статус — что привязано\n"
-        "!отвязать — убрать привязку"
+        "!все или !све — привязать обе лотереи в одну ветку/чат\n"
+        "!всеитоги — итоги Кено и Топ-3\n"
+        "!архивК / !архивТ [20] — архивы\n"
+        "!комбаК / !комбаТ — 3 умные комбинации\n\n"
+        "Национальная лотерея (Сумма Фортуны):\n"
+        "!итогФ — последний тираж и сумма\n"
+        "!архивФ [20] — архив Фортуны\n"
+        "!комбаФ — 3 комбинации по 200 тиражам\n"
+        "!фортуна — привязать автоотправку Фортуны\n"
+        "!отвязатьФ — убрать привязку Фортуны"
     )
 
 @dp.message(F.text)
 async def on_msg(message: Message):
-    text_low = message.text.strip().lower()
+    text_low = clean_cmd(message.text or "")
     chat_id = message.chat.id
     thread_id = tid(message)
 
+    # 1) Команды Национальной лотереи (Фортуна)
+    try:
+        if await nlloto.handle_nlo_command(message, bot, text_low):
+            return
+    except Exception as e:
+        logging.error(f"nlloto handler error: {e}")
+
+    # 2) Столото
     if text_low in ("!все", "!све", "!свсе", "!лотто", "!обе"):
         set_bind(chat_id, thread_id, "all")
-        await message.reply("✅ Ветка/чат привязаны ко всем лотереям: Кено и Топ-3.")
+        await message.reply("✅ Ветка/чат привязаны ко всем лотереям Столото: Кено и Топ-3.")
         for key in ALL_KEYS:
             await send_by_key(key, chat_id, thread_id)
         return
@@ -805,9 +707,7 @@ async def on_msg(message: Message):
 
     if text_low.startswith("!архивк") or text_low.startswith("!архивкено"):
         parts = text_low.split()
-        cnt = 20
-        if len(parts) > 1 and parts[1].isdigit():
-            cnt = int(parts[1])
+        cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
         draws = await fetch_archive("keno", cnt)
         if not draws:
             await message.reply("⚠️ Не удалось получить архив Кено.")
@@ -817,9 +717,7 @@ async def on_msg(message: Message):
 
     if text_low.startswith("!архивт") or text_low.startswith("!архивтоп"):
         parts = text_low.split()
-        cnt = 20
-        if len(parts) > 1 and parts[1].isdigit():
-            cnt = int(parts[1])
+        cnt = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 20
         draws = await fetch_archive("top3", cnt)
         if not draws:
             await message.reply("⚠️ Не удалось получить архив Топ-3.")
@@ -860,9 +758,7 @@ async def on_msg(message: Message):
             return
         keys = ALL_KEYS if val == "all" else (val,)
         msg = await message.reply("🧠 Анализирую архив...")
-        parts = []
-        for key in keys:
-            parts.append(await generate_smart_combos(key))
+        parts = [await generate_smart_combos(key) for key in keys]
         await msg.edit_text("\n\n".join(parts))
         return
 
@@ -877,7 +773,7 @@ async def on_msg(message: Message):
     if text_low == "!итог":
         val = get_bind(chat_id, thread_id)
         if not val:
-            await message.reply("⚠️ Сначала привяжите: !кено, !топ или !все")
+            await message.reply("⚠️ Сначала привяжите: !кено, !топ или !все (для Фортуны: !итогФ)")
             return
         msg = await message.reply("⏳ Загружаю...")
         await msg.delete()
@@ -891,15 +787,20 @@ async def on_msg(message: Message):
     if text_low == "!статус":
         val = get_bind(chat_id, thread_id)
         if val == "all":
-            await message.reply("📌 Привязано: все лотереи (Кено + Топ-3)")
+            await message.reply("📌 Привязано: все лотереи Столото (Кено + Топ-3)")
         elif val in LOTTERIES:
             await message.reply(f"📌 Привязано: {LOTTERIES[val][0]}")
         else:
-            await message.reply("Привязки нет.")
+            await message.reply("Привязки Столото нет.")
         return
 
     if text_low == "!отвязать" or text_low.startswith("!отвязать "):
-        if del_bind(chat_id, thread_id):
+        removed = del_bind(chat_id, thread_id)
+        try:
+            removed_nlo = nlloto.del_bind(chat_id, thread_id)
+        except Exception:
+            removed_nlo = False
+        if removed or removed_nlo:
             await message.reply("🗑 Привязка удалена.")
         else:
             await message.reply("Привязки не было.")
@@ -924,6 +825,12 @@ async def polling_loop():
                 elif err:
                     logging.info(f"Poll {key}: {err}")
                 await asyncio.sleep(random.uniform(1.5, 3.0))
+
+            try:
+                await nlloto.poll_nlo_once(bot)
+            except Exception as e:
+                logging.error(f"NLO poll error: {e}")
+
         except Exception as e:
             logging.error(f"Loop error: {e}")
         await asyncio.sleep(CHECK_INTERVAL)
